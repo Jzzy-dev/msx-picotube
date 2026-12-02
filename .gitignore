@@ -1,0 +1,10 @@
+build/
+*.o
+*.ppm
+out/
+out*/
+pico/lib/
+/sim
+/sim_real
+/sim_title
+tools/ptvenc

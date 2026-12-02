@@ -4,6 +4,19 @@ A video player for the MSX2, built the PicoAmp/PicoSing way: the work happens
 outside the MSX (in PicoAmp for Windows and in the cartridge's RP2350); the
 MSX2 only copies finished pictures into the VDP and shows them.
 
+| --- | --- |
+|---|---|
+| <img width="1780" height="1056" alt="1" src="https://github.com/user-attachments/assets/7ade4c12-485d-4365-a107-7d9428ec6511" /> | <img width="2000" height="1126" alt="2  folders" src="https://github.com/user-attachments/assets/97d1e2ff-c63f-4d98-80c2-782327bf817b" /> |
+
+| --- | --- |
+|---|---|
+| <img width="2000" height="1126" alt="3  wifi speed" src="https://github.com/user-attachments/assets/711a47ea-8aa3-4c2a-bf0a-2c8d4f4b5ae6" /> | <img width="2000" height="1126" alt="3  usb speed" src="https://github.com/user-attachments/assets/c3744030-b4c0-4862-84c0-2060ffeb61dd" /> |
+
+| --- | --- |
+|---|---|
+| <img width="1716" height="1016" alt="4 playing" src="https://github.com/user-attachments/assets/a13bd063-0a1b-41ba-a38c-7ff0e4e7aa80" /> | <img width="1676" height="1011" alt="5 playing" src="https://github.com/user-attachments/assets/0e06c346-bf05-405c-850e-135b57e9c4d6" /> |
+
+
 **Version 1.11: a player like PicoAmp,** movies from the microSD card and the
 network, and the PC's screen.
 

@@ -17,3 +17,4 @@ bool pclink_frame(uint8_t *slot, int slot_no, uint32_t now, bool force, int mode
 uint32_t plat_ms(void);
 void plat_load_pc(char *out, int size);
 void plat_save_pc(const char *pc);
+void plat_to_picoamp(uint32_t delay_ms);       // PICOTUBE_DUAL: restart as PicoAmp

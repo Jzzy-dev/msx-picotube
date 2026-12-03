@@ -154,6 +154,7 @@ static uint32_t pics, pics_t0, pics_n0;
 static unsigned in_fps10;
 
 bool movie_active(void) { return player; }
+
 void movie_no_title(void) { title_done = true; }   // (the simulator's scripts: straight to the player)      // (stopped, it still shows its screen)
 static void play_entry(int i);
 
@@ -168,6 +169,15 @@ static char play_kind;                  // the playing movie's: 'm' the card, 'n
 static bool browsing, helping, to_menu;      // the browser, the help page (both SCREEN 7), back to the MSX's menu
 static bool to_watch;                   // the browser's "The PC's screen": the MSX's W
 static bool testing;                    // the WiFi test's page (SCREEN 7)
+
+// Something that wants all the time there is: a movie that plays (its pictures, its
+// sound), one that starts, a list or a fetch under way, the network busy. Else core 1
+// rests between its rounds (app_poll), as PicoAmp's does
+bool movie_busy(void)
+{
+    return (open_ && !paused) || starting || waiting || title_wait || testing ||
+           fetch_busy() || yt_busy() || !esp_quiet() || link_owns();
+}
 static char seen_name[64];              // the last movie the cursor was on: what it needs
 static uint32_t seen_size, seen_ms;
 static ent_t seen;                      // (all of it: how it was made)
@@ -1231,6 +1241,21 @@ static void delete_now(void)
     news("THE PC DELETES IT ...");
 }
 
+// PICOTUBE_DUAL: A goes back to PicoAmp. The MSX is told by ST_PCSCREEN FDh,
+// goes to its RAM and says so (CMD_BYE); without it the restart comes anyway
+static bool to_amp;
+static uint32_t to_amp_at;
+
+static void go_picoamp(void)
+{
+#ifdef PICOTUBE_DUAL
+    if (to_amp) return;
+    movie_stop();
+    to_amp = true;
+    to_amp_at = plat_ms();
+#endif
+}
+
 static void browser_key(int k)
 {
     if (editing) { edit_key(k); return; }
@@ -1288,6 +1313,7 @@ static void browser_key(int k)
         if (!(mount() && fetch_start(list_card))) list_card();
         break;
     case '?': helping = true; break;
+    case 'A': case 'a': go_picoamp(); break;
     case ' ': case '+': case '=': case '-': case 'M': return;               // (the player's: below)
     default: break;
     }
@@ -1351,6 +1377,7 @@ void movie_key(int k)
     case 'X': dark = !dark; break;
     case 'B': bg_i = (uint8_t)((bg_i + 1) % sizeof bgs); break;
     case 'K': countdown = !countdown; break;
+    case 'A': go_picoamp(); break;
     default: return;
     }
     new_pic = true;
@@ -1532,10 +1559,11 @@ void movie_poll(uint32_t now)
     yt_step(now);
     if (testing) { static uint32_t shown; wt_poll(now); if (now - shown >= 500u) { shown = now; new_pic = true; } }
     pt_status[ST_PLAYER] = player ? 1 : 0;
+    if (to_amp && now - to_amp_at >= 1500u) plat_to_picoamp(1);     // (no word from the MSX)
     // the screen the MSX shows: the browser (SCREEN 7), the movie's (5 or 8), the
     // player without one (8); FFh: back to its menu (Q)
     if (player)
-        pt_status[ST_PCSCREEN] = to_menu ? 0xFF : to_watch ? 0xFE : (browsing || helping || testing) ? 7 : (open_ || starting) ? (uint8_t)screen : 8;
+        pt_status[ST_PCSCREEN] = to_amp ? 0xFD : to_menu ? 0xFF : to_watch ? 0xFE : (browsing || helping || testing) ? 7 : (open_ || starting) ? (uint8_t)screen : 8;
     pva_viz_poll(open_ && !paused && have_snd);
     if (!open_) return;
     if (have_snd) snd_pump();
@@ -1681,6 +1709,9 @@ static const char *const help_txt[] = {
     "  + -  VOLUME    M  MUTE    H  SHUFFLE    R  REPEAT    E  EQUALIZER PRESET",
     "  V  SPECTRUM / SCOPE / NONE    X  DARK    B  BACKGROUND    K  COUNT DOWN",
     "  O ESC  THE MOVIES (THE BROWSER)    ?  THIS PAGE    AT A MOVIE'S END: THE NEXT",
+#ifdef PICOTUBE_DUAL
+    "  A  PICOAMP (THE CARTRIDGE STARTS AGAIN AS PICOAMP; THE MSX RESETS)",
+#endif
     "",
     "\x02THE BROWSER",
     "  UP DOWN  THE CURSOR    LEFT RIGHT  A PAGE    ENTER  OPEN / PLAY    BS  BACK, UP",

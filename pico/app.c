@@ -19,6 +19,15 @@ void app_init(void)
     pva_viz_init();            // (the player's spectrum, from the sound)
 }
 
+// Core 1 rests between its rounds while nothing plays or loads (PicoAmp's way, 50 us):
+// running flat out, its rounds were a steady rhythm of a few kHz on the cartridge's
+// supply that some MSXes let into their sound (a high tone, another for every screen)
+bool app_idle(void)
+{
+    int m = pt_mode();
+    return !movie_busy() && !(m == VM_PC && !movie_active());
+}
+
 void app_poll(uint32_t now)
 {
     link_poll(now);            // (USB: PicoAmp as the ESP, when the PC opens the port)
@@ -30,7 +39,8 @@ void app_poll(uint32_t now)
     int c;
     while ((c = pt_command(&a)) != 0)
     {
-        if (c == CMD_LIST_SD || c == CMD_PLAY_SD || c == CMD_UP || c == CMD_RELIST || c == CMD_PLAYER) movie_command(c, a);
+        if (c == CMD_BYE) plat_to_picoamp(20);
+        else if (c == CMD_LIST_SD || c == CMD_PLAY_SD || c == CMD_UP || c == CMD_RELIST || c == CMD_PLAYER) movie_command(c, a);
         else if (c == CMD_STOP) { pclink_command(c, a); movie_command(c, a); }
         else pclink_command(c, a);
     }

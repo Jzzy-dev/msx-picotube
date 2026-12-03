@@ -51,6 +51,8 @@ void pt_unlock(uint32_t s) { (void)s; }
 static char saved_pc[64];
 uint32_t plat_ms(void) { return now_ms(); }
 void plat_load_pc(char *out, int size) { snprintf(out, (size_t)size, "%s", saved_pc); }
+static int amp_restart_ms = -1;
+void plat_to_picoamp(uint32_t delay_ms) { if (amp_restart_ms < 0) { amp_restart_ms = (int)(now_ms() + delay_ms); printf("[%6u ms] the cartridge restarts as PicoAmp in %u ms\n", now_ms(), (unsigned)delay_ms); } }
 void plat_save_pc(const char *pc) { snprintf(saved_pc, sizeof saved_pc, "%s", pc); printf("[%6u ms] the cartridge saved the PC's address: %s\n", now_ms(), pc); }
 
 // ---------------- the pretend PC ----------------
@@ -981,6 +983,13 @@ static const step_t script_titleskip[] = {
     { "\x01", 1500, "s_after" },
     { NULL, 0, NULL },
 };
+// SIM_SCRIPT=amp (built with -DPICOTUBE_DUAL): the player's A: back to PicoAmp
+static const step_t script_amp[] = {
+    { "o", 2500, NULL },                        // the browser: A there too
+    { "a", 300, "amp_browser" },
+    { "\x01", 4000, NULL },                     // (the MSX waits in RAM, then jp 0: the run ends)
+    { NULL, 0, NULL },
+};
 // SIM_SCRIPT=usbfetch: PicoAmp's list for the card fetched over the USB cable
 static const step_t script_usbfetch[] = {
     { "?", 2500, NULL },                        // ? T A: the PC's address
@@ -1329,6 +1338,7 @@ int main(int argc, char **argv)
     if (getenv("SIM_SCRIPT") && !strcmp(getenv("SIM_SCRIPT"), "two")) script = script_two;
     if (getenv("SIM_SCRIPT") && !strcmp(getenv("SIM_SCRIPT"), "title")) script = script_title;
     if (getenv("SIM_SCRIPT") && !strcmp(getenv("SIM_SCRIPT"), "titleskip")) script = script_titleskip;
+    if (getenv("SIM_SCRIPT") && !strcmp(getenv("SIM_SCRIPT"), "amp")) script = script_amp;
     if (!getenv("SIM_TITLE")) movie_no_title();     // (SIM_TITLE=1: the start's title film too)
     if (getenv("SIM_SCRIPT") && !strcmp(getenv("SIM_SCRIPT"), "wifilong")) script = script_wifilong;
     if (argc >= 4) rgb_file = fopen(argv[3], "rb");
@@ -1404,6 +1414,12 @@ int main(int argc, char **argv)
             cpu.cyc += 14;
             push16(cpu.pc);
             cpu.pc = 0x38;
+        }
+        if (cpu.pc == 0)
+        {
+            printf("[%6u ms] the MSX resets (jp 0)%s; the cartridge %s\n", now_ms(), cpu.iff1 ? "" : " with the interrupts off",
+                   amp_restart_ms < 0 ? "did not restart" : (int)now_ms() > amp_restart_ms + 500 ? "restarted well before" : "restarted too late");
+            break;
         }
         if (bios()) continue;
         if (cpu.halted) { cpu.cyc = next_int < next_ms ? next_int : next_ms; continue; }

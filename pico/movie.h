@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+bool movie_busy(void);                      // core 1 may not rest (app.c)
 bool movie_active(void);                    // a movie is open
 void movie_command(int c, uint8_t arg);     // CMD_LIST_SD, CMD_PLAY_SD, CMD_STOP
 void movie_key(int k);                      // SPACE, left / right, up / down

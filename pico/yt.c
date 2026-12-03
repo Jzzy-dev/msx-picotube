@@ -117,6 +117,7 @@ bool yt_stop(void) { return ask(Q_STOP, "yt/stop", NULL, NULL); }
 bool yt_delete(const char *rel) { return ask(Q_DELETE, "delete?path=", rel, NULL); }
 int  yt_found(void) { return n_found; }
 void yt_poll(void) { if (wp && st == YT_BUSY) web_poll(wp); }
+bool yt_busy(void) { return wp && st == YT_BUSY; }
 int  yt_state(void) { return st; }
 const char *yt_error(void) { return err; }
 const yt_status_t *yt_status(void) { return &S; }

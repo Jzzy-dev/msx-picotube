@@ -60,7 +60,7 @@ add_executable(picotube
 pico_generate_pio_header(picotube ${CMAKE_CURRENT_LIST_DIR}/msx_bus.pio)
 
 pico_set_program_name(picotube "picotube")
-pico_set_program_version(picotube "1.11")
+pico_set_program_version(picotube "1.12")
 pico_enable_stdio_uart(picotube 0)
 pico_enable_stdio_usb(picotube 0)
 
@@ -93,5 +93,16 @@ target_include_directories(picotube PRIVATE ${CMAKE_CURRENT_LIST_DIR})
 # before the library's own ffconf.h
 target_include_directories(picotube BEFORE PRIVATE ${CMAKE_CURRENT_LIST_DIR}/fatfs)
 target_compile_options(picotube PRIVATE -Wall -O2)
+
+# PICOTUBE_DUAL: PicoTube for the one .uf2 with PicoAmp (tools/dual_uf2.py): linked at 8 MB
+# into the flash (PicoAmp's firmware starts it there), its settings at 9 MB, and A in the
+# player and the browser goes back to PicoAmp
+option(PICOTUBE_DUAL "PicoTube next to PicoAmp in one firmware" OFF)
+if (PICOTUBE_DUAL)
+    file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/dual_ld/pico_flash_region.ld
+        "FLASH(rx) : ORIGIN = 0x10800000, LENGTH = 8 * 1024 * 1024\n")
+    pico_add_linker_script_override_path(picotube ${CMAKE_CURRENT_BINARY_DIR}/dual_ld FILES pico_flash_region.ld)
+    target_compile_definitions(picotube PRIVATE PICOTUBE_DUAL=1 PT_FLASH_BASE=0x800000u)
+endif()
 
 pico_add_extra_outputs(picotube)

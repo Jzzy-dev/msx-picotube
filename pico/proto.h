@@ -113,6 +113,7 @@
 #define CMD_UP          6       // the browser: the folder above (BS)
 #define CMD_RELIST      7       // the browser: the list again for W_ARG columns (40, 80)
 #define CMD_PLAYER      8       // the player's screen (the start; mode VM_PC8), a movie or not
+#define CMD_BYE         9       // PICOTUBE_DUAL: the MSX waits in its RAM now: restart as PicoAmp
 #define CMD_PLAY_SD     5       // open entry W_ARG of that list: a movie plays (mode VM_PC; ST_PCSCREEN), a folder lists (ST_KIND)
 
 // ---- video modes ----

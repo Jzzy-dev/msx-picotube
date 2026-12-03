@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include "pico/stdlib.h"
+#include "hardware/watchdog.h"
 #include "pico/multicore.h"
 #include "hardware/pio.h"
 #include "hardware/clocks.h"
@@ -55,8 +56,24 @@ void __not_in_flash_func(pt_unlock)(uint32_t saved) { spin_unlock(lock, saved); 
 // ---------------------------------------------------------------------
 uint32_t plat_ms(void) { return to_ms_since_boot(get_absolute_time()); }
 
-// The PC's address: the flash at 1 MB ("PTS1" + text)
-#define SET_OFFSET  0x100000u
+// The PC's address: the flash at 1 MB ("PTS1" + text); next to PicoAmp (PICOTUBE_DUAL)
+// 1 MB after PicoTube's own start, at 9 MB
+#ifndef PT_FLASH_BASE
+#define PT_FLASH_BASE 0u
+#endif
+#define SET_OFFSET  (PT_FLASH_BASE + 0x100000u)
+
+// Back to PicoAmp (PICOTUBE_DUAL): an ordinary restart starts PicoAmp's firmware
+void plat_to_picoamp(uint32_t delay_ms)
+{
+#ifdef PICOTUBE_DUAL
+    watchdog_hw->scratch[1] = 0;
+    watchdog_hw->scratch[0] = 0;
+    watchdog_reboot(0, 0, delay_ms ? delay_ms : 1);
+#else
+    (void)delay_ms;
+#endif
+}
 
 void plat_load_pc(char *out, int size)
 {
@@ -159,7 +176,11 @@ size_t uart_hal_read(uint8_t *p, size_t n)
 static void core1_main(void)
 {
     app_init();
-    while (true) app_poll(plat_ms());
+    while (true)
+    {
+        app_poll(plat_ms());
+        if (app_idle()) busy_wait_us_32(50);    // (core 0 serves the bus with its interrupts off: no alarm, no WFE)
+    }
 }
 
 static uint32_t core1_stack[16 * 1024 / 4];

@@ -17,8 +17,19 @@ MSX2 only copies finished pictures into the VDP and shows them.
 | <img width="1716" height="1016" alt="4 playing" src="https://github.com/user-attachments/assets/a13bd063-0a1b-41ba-a38c-7ff0e4e7aa80" /> | <img width="1676" height="1011" alt="5 playing" src="https://github.com/user-attachments/assets/0e06c346-bf05-405c-850e-135b57e9c4d6" /> |
 
 
-**Version 1.11: a player like PicoAmp,** movies from the microSD card and the
+**Version 1.12: a player like PicoAmp,** movies from the microSD card and the
 network, and the PC's screen.
+
+New in 1.12: **PicoAmp and PicoTube in one firmware.** `bin/picoamp-picotube_wifi.uf2`
+(with the ESP-01) and `bin/picoamp-picotube.uf2` hold both: the MSX boots into PicoAmp;
+PicoAmp's **Y** restarts the cartridge as PicoTube and PicoTube's **A** (player and browser)
+back again. The screen goes dark for about 2 seconds, then the MSX resets into the other one.
+Switching the MSX off and on starts PicoAmp; its reset button keeps the one that runs. The PC's
+address is kept in a new place there (type it once more). Building: see below. And **a quieter
+cartridge:** the high "cricket" tone some MSXes let into their sound (another pitch for every
+screen) is gone: the MSX waits for its frame interrupt when there is nothing new instead of
+asking the cartridge again and again, and the cartridge's second core rests between its rounds
+while nothing plays or loads, as PicoAmp's does.
 
 New in 1.11: **a title film at the start.** The first time the player starts, it plays
 "MSX Music Video, BY JZZY & CLAUDE" (WELCOME in the top line): a SCREEN 8 close-up of
@@ -268,6 +279,7 @@ PicoAmp's bottom row: the controls, SHF, REP, EQ and its preset, VOL.
 | B | the background: PicoAmp's navy, black, blue, grey, green, red |
 | K | the time counting down to the end (and back) |
 | O | the browser (the movie plays on) |
+| A | PicoAmp (only in `PICOAMP-PICOTUBE.UF2`, the firmware with both; also in the browser): the cartridge starts again as PicoAmp and the MSX resets after about 2 seconds |
 | ? | the help page (the keys, the mouse; there **T**: the menu, ESC / ? / X: close) |
 | X (the box, by mouse) | the menu: the PC's screen, its address, the speed test, the test videos (the movie stops; F or ESC: the player again) |
 
@@ -459,6 +471,21 @@ cmake -S pico -B build -G Ninja && ninja -C build    # build/picotube.uf2
 cc -O2 -Ipico -Itools -o tools/ptvenc tools/ptvenc.c tools/ptvwrite.c pico/vstream.c -lm   # the converter's encoder
 ```
 
+One firmware with PicoAmp and PicoTube: PicoAmp's LoadROM firmware (engine 0.23 or newer)
+starts PicoTube when PicoAmp's Y asks for it; PicoTube is then built to sit 8 MB into the flash
+(its PC address at 9 MB), and the two `.uf2` files are put together:
+
+```sh
+cmake -S pico -B build-dual -G Ninja -DPICOTUBE_DUAL=ON && ninja -C build-dual
+loadrom -pa -w -o picoamp_wifi.uf2                   # PicoAmp's (msx-picoplay-picoamp)
+python3 tools/dual_uf2.py picoamp_wifi.uf2 build-dual/picotube.uf2 PICOAMP-PICOTUBE.UF2
+```
+
+PicoAmp leaves a mark in the RP2350's watchdog scratch registers and restarts the chip; the
+firmware's first start-up step finds it and starts PicoTube's own code at 8 MB. Meanwhile the
+MSX waits in its RAM for about 2 seconds, then resets and finds the other ROM. PicoTube's A
+restarts the chip without the mark: PicoAmp again.
+
 ## Simulator (on a PC)
 
 ```sh
@@ -467,12 +494,13 @@ gcc -O2 -Wno-format-truncation -Ipico -Itests/hostinc -I$Z -Itests -o sim tests/
     tests/usb_sim.c tests/host_ff.c tests/sound_sim.c pico/proto.c pico/render.c pico/app.c pico/pcview.c \
     pico/pclink.c pico/movie.c pico/fetch.c pico/yt.c pico/wifitest.c pico/netsrc.c pico/media.c \
     pico/vstream.c pico/pva/pva_viz.c pico/pva/pva_eq.c pico/net/esp.c pico/net/web.c pico/net/link.c \
-    $Z/z80.c -lm
+    pico/title_ptv.c $Z/z80.c -lm
 ./sim msx/PICOTUBE.ROM out [frames.rgb]          # (128 x 72 RGB frames, e.g. from ffmpeg)
 SIM_SCRIPT=yt|card|mouse|end ./sim ...           # other walks: YouTube, the card, the mouse, a movie's end
 tests/usb_e2e.sh PICOAMP_TEST_BIN A.PTV B.PTV    # the USB cable: the simulator on a pty to PicoAmp's test build
 tests/usb_card_e2e.sh PICOAMP_TEST_BIN           # PicoAmp asks about the card over the cable (partitions, pages, delete)
 SIM_STALL_CLOSE=1 SIM_SCRIPT=wifilong ...        # a server that gives up on a long pause: the movie goes on
+SIM_SCRIPT=amp ./sim ...                         # (built with -DPICOTUBE_DUAL) A: back to PicoAmp, the MSX's reset
 ```
 
 Runs the ROM on a simulated MSX2 (superzazu/z80 with the MSX's M1 wait, a

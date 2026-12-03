@@ -96,6 +96,7 @@ CMD_PLAY_SD equ 5
 CMD_UP    equ 6
 CMD_RELIST equ 7
 CMD_PLAYER equ 8
+CMD_BYE   equ 9            ; the MSX waits in RAM: restart as PicoAmp
 W_FONT    equ 7F8Ch
 W_CLICK   equ 7F8Dh            ; a mouse click: 0, button (1 left, 2 right), x, y
 
@@ -695,7 +696,12 @@ video:
         ld a,(ST_PCSCR)
         cp 0FFh                 ; (the help's T, the X box: the menu)
         jr z,.exit
-        cp 0FEh                 ; (the browser's "The PC's screen": the menu's W)
+        cp 0FDh                 ; (A: PicoAmp, the one firmware for both)
+        jr nz,.noamp
+        ld a,CMD_BYE            ; (from RAM on: the cartridge restarts)
+        ld (W_CMD),a
+        jp amp_reset
+.noamp: cp 0FEh                 ; (the browser's "The PC's screen": the menu's W)
         jr nz,.nowat
         ld a,1
         ld (WATCHNOW),a
@@ -718,9 +724,9 @@ video:
 .nopc:  ld a,(ST_SEQ)
         ld hl,SEQL
         cp (hl)
-        jp z,.loop
+        jr z,.idle
         call pick_page          ; a page that is not shown and not waiting
-        jp c,.loop
+        jr c,.idle
         ld a,(TPAGE)
         ld (W_TAKE),a           ; take the newest frame, for that page
         ld a,(ST_TSLOT)
@@ -736,6 +742,12 @@ video:
         ld a,(TPAGE)
         ld (PPAGE),a            ; shown at the next frame interrupt
         ei
+        jp .loop
+; nothing new: wait for the frame interrupt (HALT) instead of asking the
+; cartridge again and again. A loop of cartridge reads every few hundred
+; microseconds is a tone of a few kHz on the bus, which some MSXes let into
+; their sound (a high "cricket"); now the bus is quiet until the next frame.
+.idle:  halt
         jp .loop
 
 ; TPAGE = the next page after the last one written that is neither shown
@@ -1194,7 +1206,7 @@ msx1:
 txt_msx1:
         db "PicoTube needs an MSX2.",0
 txt_title:
-        db "PicoTube 1.11 - video for the MSX2 with the PicoVerse 2350",13,10
+        db "PicoTube 1.12 - video for the MSX2 with the PicoVerse 2350",13,10
         db "Frame interrupt: ",0
 txt_hz: db " Hz.  ",0
 txt_pico_ok:
@@ -1835,6 +1847,26 @@ wait_ce_ram:
         out (VDP_C),a
         ei
         ret
+
+; PicoAmp again (the one firmware for both, the player's A): the cartridge
+; restarts as PicoAmp, so wait here in RAM (the picture off) for about 2 s
+; (3.58 MHz; the cartridge may hold /WAIT meanwhile), then the MSX's reset
+amp_reset:
+        di
+        ld a,(RG1SAV)
+        and 0BFh
+        out (VDP_C),a
+        ld a,80h+1
+        out (VDP_C),a
+        ld d,5
+.o:     ld bc,0
+.i:     dec bc                  ; 26 T: 65536 x = 0.48 s
+        ld a,b
+        or c
+        jr nz,.i
+        dec d
+        jr nz,.o
+        jp 0
 
         ENT
 ramcode_len equ $ - ramcode_src

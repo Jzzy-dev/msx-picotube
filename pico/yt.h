@@ -16,6 +16,7 @@ typedef struct
     char     name[64], msg[80];
 } yt_status_t;
 
+bool yt_busy(void);                         // a question to the PC under way
 bool yt_search(const char *q, int page, yt_add_fn add);   // "" : the link on the PC's clipboard; 15 a page
 int  yt_found(void);                            // videos the last search gave
 bool yt_get(const char *id, const char *opts);  // make it ("&r=64&m=s8&b=0&k=96"; then yt_ask_status)

@@ -6,7 +6,11 @@ MSX2 only copies finished pictures into the VDP and shows them.
 
 | --- | --- |
 |---|---|
-| <img width="1780" height="1056" alt="1" src="https://github.com/user-attachments/assets/7ade4c12-485d-4365-a107-7d9428ec6511" /> | <img width="2000" height="1126" alt="2  folders" src="https://github.com/user-attachments/assets/97d1e2ff-c63f-4d98-80c2-782327bf817b" /> |
+| <img width="1780" height="1056" alt="1" src="https://github.com/user-attachments/assets/7ade4c12-485d-4365-a107-7d9428ec6511" /> | <img width="1600" height="900" alt="3 1 menu" src="https://github.com/user-attachments/assets/31f5b419-b3dd-4452-8550-86792dccfba8" /> |
+
+| --- | --- |
+|---|---|
+| <img width="1600" height="900" alt="3  covers" src="https://github.com/user-attachments/assets/715d60b7-cf1b-4e02-9e9f-b26e5a904378" /> | <img width="1600" height="900" alt="4  list" src="https://github.com/user-attachments/assets/f872b8d9-fbdb-4fc0-91fc-05acfbdf36a1" /> |
 
 | --- | --- |
 |---|---|

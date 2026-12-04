@@ -40,6 +40,9 @@
 #include "vstream.h"
 #include "ui.h"
 #include "pva/pva_internal.h"
+#include "history.h"
+#include "plist.h"
+#include "covers.h"
 
 #define MAX_ENT     35
 #include "shared.h"
@@ -59,12 +62,15 @@ typedef struct
     uint8_t scr, bw, bh;                // how it was made (its 'M' and 'N'), 0: not known
     uint16_t snd, lim, avg;             // the sound's kbit/s, the limit's KB/s, KB/s on average
     bool note;
+    bool kept;                          // the history's: G kept it
+    bool fav;                           // one of the favourites (* or 8)
+    char src;                           // the history's: where it is ('m' card, 'p' the PC, 'u' a server, 'y' YouTube)
 } ent_t;
 // kind: 'm' a movie on the card (ref: its path), 'N' the network, 's' a source,
 // 'd' a folder (ref: its id / name), 'n' a movie on the network (ref: its address), 'u' back
 static ent_t ents[MAX_ENT];
 static int n_ent;
-enum { LV_CARD, LV_SOURCES, LV_FOLDER, LV_YT };
+enum { LV_CARD, LV_SOURCES, LV_FOLDER, LV_YT, LV_HIST, LV_PLISTS, LV_PLIST };
 static int level;
 static bool waiting;                // media.c works on a list
 static unsigned list_gen;           // + 1 each new list
@@ -173,6 +179,9 @@ static bool testing;                    // the WiFi test's page (SCREEN 7)
 // Something that wants all the time there is: a movie that plays (its pictures, its
 // sound), one that starts, a list or a fetch under way, the network busy. Else core 1
 // rests between its rounds (app_poll), as PicoAmp's does
+// a movie that plays now (its pictures and sound want core 1 often), or one that starts
+bool movie_playing(void) { return (open_ && !paused && !ended) || starting || testing || title_wait; }
+
 bool movie_busy(void)
 {
     return (open_ && !paused) || starting || waiting || title_wait || testing ||
@@ -185,15 +194,44 @@ static ent_t seen;                      // (all of it: how it was made)
 static int yo_rate, yo_mode, yo_light, yo_snd, yt_page = 1;
 static const int yo_rates[4] = { 64, 48, 32, 0 }, yo_snds[3] = { 96, 64, 128 };   // (0: MAX, no limit)
 static bool yo_rate_set;                // (R pressed: else MAX over the USB cable, 64 over the WiFi)
+static bool yo_snd_set;                 // (S pressed: else 128 kbit/s over the USB cable, 96 over the WiFi)
 static const char *const yo_modes[3] = { "s8", "s5", "s5l" }, *const yo_mnames[3] = { "SCREEN 8", "SCREEN 5", "SCREEN 5 LARGE" };
 // D: the entry to delete once Y says so (-1: none); the PC's answer awaited
 static int del_i = -1;
 static bool del_wait;
 static char del_name[64];
+// G: keep a YouTube preview on the PC (its History: the last 5) in its movie folder;
+// History's list (the PC's answer awaited)
+static bool keep_wait, hist_wait;
+// the history (history.c, on the card): its page, where it was opened from, the clear's
+// question; G on the preview that plays: kept when it stops (park_id)
+#define HIST_PAGE (MAX_ENT - 5)
+static int hist_page, hist_from, hist_which;     // (hist_which: HIST_PLAYED, HIST_FAVS)
+static bool clr_ask;
+static char park_id[24];
+// C: the list's YouTube videos as covers (covers.c): their places in the list
+static int cov_ix[MAX_ENT], cov_n;
+// playlists (plist.c, on the card): the one that plays in order (seq_path, its place
+// seq_at; "": none) and the queue (up next: first, each taken out as it starts); the
+// one the browser shows (LV_PLIST: pl_path_, the queue when pl_isq), its page, its
+// first entry's place in the list, where to go back to; the PC's lists asked, one of
+// them copied onto the card; I's choice (pick_i: the movie's place, -1 none)
+#define PL_PAGE (MAX_ENT - 8)
+static char seq_path[100], pl_path_[100], pick_path[100], last_pick[100];
+#define imp_path pick_path                // (the import's: never with I's choice)
+static int seq_at, pl_page, pl_first, pl_back, pls_from, imp_n, pick_i = -1, pick_n, pick_count;
+static bool pl_isq, pl_ask, pls_wait, imp_wait, make_seq;
+static int end_try = -2;                // the end's next (up_next) tried: -2 not yet
+// the edit box: YouTube's search, or a playlist's name
+enum { ED_SEARCH, ED_NEW, ED_RENAME, ED_SAVEQ };
+static int ed_for;
+static char ed_name[40];
+static char keep_name[64], keep_ref[168], play_ref[168];
 static int help_page;
 // YouTube (yt.c): the search typed in the browser, the movie the PC makes
 static bool editing, yt_wait, making;
 static char edit[61], make_id[24], make_name[64];
+static bool make_old;                   // the PC's PicoAmp is older: no preview (it keeps every video)
 static uint32_t make_poll;
 enum { MK_GET, MK_WAIT, MK_ASK };
 static int make_st;
@@ -219,6 +257,11 @@ static void news(const char *m)
     status_bad = false;
     new_pic = true;
 }
+
+// a short word on the player's screen (its info line, 4 s): G's answers
+static char note[40];
+static uint32_t note_t;
+static void player_note(const char *m) { snprintf(note, sizeof note, "%s", m); note_t = plat_ms(); new_pic = true; }
 
 static bool mount(void)
 {
@@ -269,9 +312,11 @@ static int up_index(void)
 }
 
 static int list_first = -1;            // the cursor's first place (the card: its folder's first)
+static void fav_mark(void);
 static void publish(void)
 {
     list_gen++;
+    fav_mark();
     // the cursor: on the movie that plays, if it is in this list (next and
     // previous go on through it then)
     cur = 0;
@@ -371,10 +416,13 @@ static void list_card(void)
     level = LV_CARD;
     n_ent = 0;
     add_ent("Network: PicoAmp on the PC, YouTube, media servers", "", 'N', 0, 0);
+    add_ent("Favourites (* or 8 on a movie: on / off)", "", 'J', 0, 0);
+    add_ent("History: the last 50 played (G keeps, D takes out)", "", 'H', 0, 0);
+    add_ent("Playlists and the queue (U: up next, I: into a playlist)", "", 'L', 0, 0);
     if (mount())
     {
         DIR dd;
-        static FILINFO fi;
+        FILINFO fi;                                     // (core 1's stack: roomy, the RAM is not)
         if (!card_dir[0])
         {
             static const char *const dirs[] = { "0:/MOVIES", "0:/PICOTUBE" };
@@ -422,7 +470,8 @@ static void list_card(void)
         {
             size_t n = strlen(fi.fname);
             bool dir = fi.fattrib & AM_DIR;
-            if (dir ? skip_dir(&fi) : (n < 5 || strcasecmp(fi.fname + n - 4, ".ptv") || (fi.fattrib & AM_HID))) continue;
+            bool m3u = !dir && ((n > 4 && !strcasecmp(fi.fname + n - 4, ".m3u")) || (n > 5 && !strcasecmp(fi.fname + n - 5, ".m3u8")));
+            if (dir ? skip_dir(&fi) : ((n < 5 || strcasecmp(fi.fname + n - 4, ".ptv") || (fi.fattrib & AM_HID)) && !m3u)) continue;
             if (root && dir && (!strcasecmp(fi.fname, "MOVIES") || !strcasecmp(fi.fname, "PICOTUBE"))) continue;
             // (this page's: from the page's first on)
             if (seen_n++ < card_page * CARD_PAGE) continue;
@@ -431,6 +480,7 @@ static void list_card(void)
             snprintf(path, sizeof path, "%s/%s", card_dir, fi.fname);
             if (strlen(path) >= sizeof ents[0].ref) continue;
             if (dir) { snprintf(nm, sizeof nm, "%s", fi.fname); add_ent(nm, path, 'c', 0, 0); continue; }
+            if (m3u) { snprintf(nm, sizeof nm, "%.50s (playlist)", fi.fname); add_ent(nm, path, 'l', 0, 0); continue; }
             snprintf(nm, sizeof nm, "%.*s", (int)(n - 4 > 63 ? 63 : n - 4), fi.fname);
             if (add_ent(nm, path, 'm', (uint32_t)fi.fsize, 0)) ents[n_ent - 1].ms = card_ms_info(path, &ents[n_ent - 1]);
         }
@@ -573,6 +623,9 @@ static void list_sources(void)
         add_ent("The PC's screen (PicoAmp for Windows)", "", 'W', 0, 0);
         add_ent(link_usb() ? "Speed test: the USB cable to the PC" : "WiFi test: the speed to the PC", "", 'T', 0, 0);
     }
+    add_ent("Favourites (* or 8 on a movie: on / off)", "", 'J', 0, 0);
+    add_ent("History: the last 50 played (G keeps, D takes out)", "", 'H', 0, 0);
+    add_ent("Playlists and the queue (U: up next, I: into a playlist)", "", 'L', 0, 0);
     for (int i = 0; i < media_count(); i++)
     {
         char r[12];
@@ -594,6 +647,16 @@ static void folder_start(void)
 
 static void open_entry(int i);
 static void search(void);
+static void list_history(void);
+static void hist_record(const ent_t *e);
+static void list_playlists(void);
+static void list_plist(void);
+static void pl_open(const char *path, bool queue, int back);
+static void make_start(const char *id, const char *name);
+static void name_edit(int what, const char *start);
+static void play_ent(const ent_t *src, int i);
+static void hist_ent(const hist_t *h, int i, void *u);
+static char ent_key(char kind, const char *ref, char *out, size_t n);
 
 // ---------------------------------------------------------------- the source
 static void src_seek(uint32_t at)
@@ -760,6 +823,7 @@ void movie_stop(void)
 
 static void reset_movie(const char *name)
 {
+    end_try = -2;
     eof = paused = ended = pend = pal_due = dropping = false;
     reopen_pos = 0;
     reopen_n = 0;
@@ -990,13 +1054,388 @@ static void seek_to(int32_t target)
 }
 
 // ---------------------------------------------------------------- the MSX
+
+// ---- YouTube's video made by the PC (a preview: its last 5 kept, G keeps one for
+// good); it plays as soon as it can
+static void make_start(const char *id, const char *name)
+{
+    char o[64];
+    if (!yo_rate_set) yo_rate = link_usb() ? 3 : 0;
+    if (!yo_snd_set) yo_snd = link_usb() ? 2 : 0;
+    snprintf(o, sizeof o, "&r=%d&m=%s&b=%d&k=%d&p=1", yo_rates[yo_rate], yo_modes[yo_mode], yo_light, yo_snds[yo_snd]);
+    if (!yt_get(id, o)) { make_seq = false; fail(yt_error()); end_try = -2; return; }
+    making = true;
+    make_st = MK_GET;
+    snprintf(make_id, sizeof make_id, "%s", id);
+    snprintf(make_name, sizeof make_name, "%s", name);
+    news("ASKING THE PC ...");
+}
+
+// ---- playlists (plist.c)
+// an entry of the history / a playlist as one of the list's
+static void ent_of(const hist_t *h, ent_t *e)
+{
+    memset(e, 0, sizeof *e);
+    e->kind = h->kind == 'm' ? 'm' : h->kind == 'y' ? 'y' : 'n';
+    if (h->kind == 'p') snprintf(e->ref, sizeof e->ref, "\x03%s", h->ref);     // (the PC's movie folder)
+    else snprintf(e->ref, sizeof e->ref, "%s", h->ref);
+    snprintf(e->name, sizeof e->name, "%s", h->name);
+    e->ms = h->ms;
+    e->kept = h->kept;
+    e->src = h->kind;
+}
+
+// one of a playlist (or the queue) plays, not as one of the browser's list
+static void play_hist(const hist_t *h)
+{
+    ent_t e;
+    ent_of(h, &e);
+    player = true;
+    if (e.kind == 'y') { make_seq = true; make_start(e.ref, e.name); return; }
+    play_ent(&e, -1);
+}
+
+// the next: the queue's first (taken out), else the playlist's that plays (shuffled,
+// again from the start with repeat). 1: it starts; 0: none (the playlist's end: it
+// stays there); -1: no queue, no playlist (the list's own next then)
+static int up_next(int dir)
+{
+    hist_t h;
+    if (!mount()) return -1;
+    if (dir > 0 && pl_pop(PL_QUEUE, &h))
+    {
+        play_hist(&h);
+        if (browsing && level == LV_PLIST && pl_isq) { int c = cur; list_plist(); cur = c < n_ent ? c : n_ent - 1; top = cur / BR_LIST * BR_LIST; }
+        return 1;
+    }
+    if (!seq_path[0]) return -1;
+    int n = pl_list(seq_path, 0, 0, NULL, NULL), j;
+    if (!n) { seq_path[0] = 0; return 0; }
+    if (shf && n > 1 && dir > 0)
+    {
+        rnd = rnd * 1103515245u + 12345u;
+        j = (seq_at + 1 + (int)((rnd >> 16) % (unsigned)(n - 1))) % n;
+    }
+    else
+    {
+        j = seq_at + dir;
+        if (j < 0 || j >= n) { if (!rep) return 0; j = dir > 0 ? 0 : n - 1; }
+    }
+    if (!pl_get(seq_path, j, &h)) return 0;
+    seq_at = j;
+    play_hist(&h);
+    return 1;
+}
+
+static void pls_add(const char *name, const char *path, void *u)
+{
+    (void)u;
+    char t[64];
+    snprintf(t, sizeof t, "%.48s (%d)", name, pl_list(path, 0, 0, NULL, NULL));
+    add_ent(t, path, 'l', 0, 0);
+}
+
+// the PC's (PicoAmp's Videos\PicoTube\Playlists): added as they come
+static void pc_pls_add(const char *name)
+{
+    if (level != LV_PLISTS) return;
+    char t[64];
+    snprintf(t, sizeof t, "The PC's: %.36s (onto the card)", name);
+    if (add_ent(t, name, 'k', 0, 0)) { pt_status[ST_COUNT] = (uint8_t)n_ent; new_pic = true; }
+}
+
+static void list_playlists(void)
+{
+    level = LV_PLISTS;
+    n_ent = 0;
+    status[0] = 0;
+    add_ent("..", "", 'u', 0, 0);
+    snprintf(path_txt, sizeof path_txt, "PLAYLISTS (ON THE CARD: /PICOTUBE/LISTS)");
+    if (!mount()) { publish(); fail("NO MICROSD CARD: NO PLAYLISTS"); return; }
+    char t[64];
+    snprintf(t, sizeof t, "The queue: %d up next (U on a movie adds it)", pl_list(PL_QUEUE, 0, 0, NULL, NULL));
+    add_ent(t, PL_QUEUE, 'q', 0, 0);
+    int first = n_ent;
+    pl_lists(pls_add, NULL);
+    qsort(ents + first, (size_t)(n_ent - first), sizeof *ents, by_name);
+    add_ent("A new playlist (its name typed)", "", 'w', 0, 0);
+    list_first = 1;
+    list_gen++;
+    publish();
+    if (first == n_ent - 1) news("NO PLAYLISTS YET: I ON A MOVIE ADDS IT TO A NEW ONE");
+    if (pclink_pc()[0] && pclink_net() && !yt_busy() && yt_plists(pc_pls_add)) pls_wait = true;
+}
+
+static void list_plist(void)
+{
+    level = LV_PLIST;
+    n_ent = 0;
+    status[0] = 0;
+    add_ent("..", "", 'u', 0, 0);
+    int total = mount() ? pl_list(pl_path_, 0, 0, NULL, NULL) : 0;
+    bool skip = pl_skipped();
+    if (pl_page * PL_PAGE >= total && pl_page) pl_page = (total - 1) / PL_PAGE;
+    if (pl_page > 0) add_ent("Previous ones", "-", 'g', 0, 0);
+    pl_first = n_ent;
+    if (total) pl_list(pl_path_, pl_page * PL_PAGE, PL_PAGE, hist_ent, NULL);
+    if ((pl_page + 1) * PL_PAGE < total) add_ent("More", "+", 'g', 0, 0);
+    if (pl_isq) { if (total) { add_ent("Save the queue as a playlist", "", 'S', 0, 0); add_ent("Clear the queue (asks first; the movies stay)", "", 'Z', 0, 0); } }
+    else { add_ent("Rename this playlist", "", 'r', 0, 0); add_ent("Delete this playlist (asks first; the movies stay)", "", 'Z', 0, 0); }
+    char nm[48];
+    if (pl_isq) snprintf(path_txt, sizeof path_txt, "THE QUEUE: %d UP NEXT  (D OUT  , . MOVE)", total);
+    else snprintf(path_txt, sizeof path_txt, "PLAYLIST %.28s: %d  (D OUT  , . MOVE)", pl_name(pl_path_, nm, sizeof nm), total);
+    list_first = total ? pl_first : 0;
+    list_gen++;
+    publish();
+    if (!mount()) fail("NO MICROSD CARD: NO PLAYLISTS");
+    else if (!total) news(pl_isq ? "NOTHING UP NEXT: U ON A MOVIE (A LIST, THE COVERS) ADDS IT" : "EMPTY: I ON A MOVIE (A LIST, THE COVERS) ADDS IT HERE");
+    else if (skip) news("SOME LINES OF IT ARE NOT FOR PICOTUBE (SKIPPED)");
+}
+
+static void pl_open(const char *path, bool queue, int back)
+{
+    snprintf(pl_path_, sizeof pl_path_, "%s", path);
+    pl_isq = queue;
+    pl_back = back;
+    pl_page = 0;
+    list_plist();
+}
+
+// the cursor's movie in the history's form (false: not a movie)
+static bool hist_of(const ent_t *e, hist_t *h)
+{
+    memset(h, 0, sizeof *h);
+    if (e->kind != 'm' && e->kind != 'n' && e->kind != 'y') return false;
+    char k = ent_key(e->kind, e->ref, h->ref, sizeof h->ref);
+    if (!k) return false;
+    h->kind = k;
+    h->ms = e->ms;
+    snprintf(h->name, sizeof h->name, "%s", e->name);
+    return true;
+}
+
+// U: into the queue (up next)
+static void queue_add(const ent_t *e)
+{
+    hist_t h;
+    if (!hist_of(e, &h)) { fail("U: A MOVIE (THE CARD'S, THE PC'S, A SERVER'S, YOUTUBE'S)"); return; }
+    if (!mount()) { fail("NO MICROSD CARD: NO QUEUE"); return; }
+    if (!pl_add(PL_QUEUE, &h)) { fail("THE QUEUE IS FULL (200)"); return; }
+    char l[BR_COLS + 1];
+    snprintf(l, sizeof l, "UP NEXT (%d IN THE QUEUE): %.50s", pl_list(PL_QUEUE, 0, 0, NULL, NULL), e->name);
+    if (level == LV_PLIST && pl_isq) { int c = cur; list_plist(); cur = c; }
+    news(l);
+}
+
+// I: which playlist (the one chosen last first; after the lists: a new one)
+typedef struct { int n, want; char *path; } nth_u;
+static void nth_one(const char *name, const char *path, void *u)
+{
+    (void)name;
+    nth_u *x = u;
+    if (x->n == x->want) snprintf(x->path, sizeof pick_path, "%s", path);
+    if (x->want < 0 && !strcmp(path, last_pick)) x->path[0] = (char)(x->n + 1);     // (its place, + 1)
+    x->n++;
+}
+
+static void pick_show(void)
+{
+    char l[BR_COLS + 1], nm[48];
+    if (pick_n >= pick_count)
+    {
+        // a new one: "PLAYLIST 1", 2 ... (the first name free)
+        for (int k = 1; k < 100; k++)
+        {
+            FILINFO fi;
+            char t[20];
+            snprintf(t, sizeof t, "PLAYLIST %d", k);
+            pl_path(t, pick_path, sizeof pick_path);
+            if (f_stat(pick_path, &fi) != FR_OK) break;
+        }
+        snprintf(l, sizeof l, "INTO A NEW ONE (%s)? I: ANOTHER  ENTER: YES  ESC: NO", pl_name(pick_path, nm, sizeof nm));
+    }
+    else
+    {
+        nth_u x = { 0, pick_n, pick_path };
+        pl_lists(nth_one, &x);
+        snprintf(l, sizeof l, "INTO %.30s (%d)? I: ANOTHER  ENTER: YES  ESC: NO", pl_name(pick_path, nm, sizeof nm), pl_list(pick_path, 0, 0, NULL, NULL));
+    }
+    news(l);
+    status_bad = true;
+}
+
+static void pick_start(int i)
+{
+    hist_t h;
+    if (i < 0 || i >= n_ent || !hist_of(&ents[i], &h)) { fail("I: A MOVIE (THE CARD'S, THE PC'S, A SERVER'S, YOUTUBE'S)"); return; }
+    if (!mount()) { fail("NO MICROSD CARD: NO PLAYLISTS"); return; }
+    pick_i = i;
+    char at[2] = "";
+    nth_u x = { 0, -1, at };
+    pick_count = pl_lists(nth_one, &x);
+    pick_n = at[0] ? at[0] - 1 : 0;
+    pick_show();
+}
+
+// I's keys: I another, ENTER into it, another key: no. True: taken
+static bool pick_key(int k)
+{
+    if (pick_i < 0) return false;
+    if (k == 'I') { pick_n = (pick_n + 1) % (pick_count + 1); pick_show(); return true; }
+    int i = pick_i;
+    pick_i = -1;
+    status[0] = 0;
+    if (k != 0x0D) { new_pic = true; return true; }
+    hist_t h;
+    char l[BR_COLS + 1], nm[48];
+    if (i >= n_ent || !hist_of(&ents[i], &h)) return true;
+    if (!pl_add(pick_path, &h)) { fail("IT CANNOT BE ADDED (FULL: 200?)"); return true; }
+    snprintf(last_pick, sizeof last_pick, "%s", pick_path);
+    snprintf(l, sizeof l, "ADDED TO %.24s (%d): %.36s", pl_name(pick_path, nm, sizeof nm), pl_list(pick_path, 0, 0, NULL, NULL), h.name);
+    if (level == LV_PLIST && !strcmp(pl_path_, pick_path)) { int c = cur; list_plist(); cur = c; }
+    if (level == LV_PLISTS) { int c = cur; list_playlists(); cur = c; }
+    news(l);
+    return true;
+}
+
+// the edit box for a playlist's name
+static void name_edit(int what, const char *start)
+{
+    ed_for = what;
+    snprintf(ed_name, sizeof ed_name, "%s", start);
+    editing = true;
+    new_pic = true;
+}
+
+static void name_done(void)
+{
+    int what = ed_for;
+    char p[100], nm[48], l[BR_COLS + 1];
+    FILINFO fi;
+    editing = false;
+    ed_for = ED_SEARCH;
+    if (!mount()) { fail("NO MICROSD CARD"); return; }
+    if (what == ED_RENAME)
+    {
+        // (beside it: the card's folder it is in)
+        char d[100];
+        snprintf(d, sizeof d, "%s", pl_path_);
+        char *sl = strrchr(d, '/');
+        if (!sl || !pl_path(ed_name, p, sizeof p)) { fail("NO NAME"); return; }
+        *sl = 0;
+        char np[140];
+        snprintf(np, sizeof np, "%s%s", d, strrchr(p, '/'));
+        if (strlen(np) >= sizeof p) { fail("TOO LONG"); return; }
+        snprintf(p, sizeof p, "%s", np);
+    }
+    else if (!pl_path(ed_name, p, sizeof p)) { fail("NO NAME"); return; }
+    if (f_stat(p, &fi) == FR_OK && strcasecmp(p, pl_path_)) { fail("THERE IS ONE BY THAT NAME ALREADY"); return; }
+    if (what == ED_NEW)
+    {
+        if (!pl_create(p)) { fail("IT CANNOT BE WRITTEN ON THE CARD"); return; }
+        pl_open(p, false, LV_PLISTS);
+        snprintf(l, sizeof l, "A NEW PLAYLIST: %s (I ON A MOVIE ADDS IT HERE)", pl_name(p, nm, sizeof nm));
+        news(l);
+    }
+    else if (what == ED_RENAME)
+    {
+        f_unlink(p);                                    // (only itself: the same name, other letters)
+        if (f_rename(pl_path_, p) != FR_OK) { fail("IT CANNOT BE RENAMED"); return; }
+        if (!strcmp(seq_path, pl_path_)) snprintf(seq_path, sizeof seq_path, "%s", p);
+        if (!strcmp(last_pick, pl_path_)) snprintf(last_pick, sizeof last_pick, "%s", p);
+        snprintf(pl_path_, sizeof pl_path_, "%s", p);
+        list_plist();
+        snprintf(l, sizeof l, "RENAMED: %s", pl_name(p, nm, sizeof nm));
+        news(l);
+    }
+    else
+    {
+        if (!pl_copy(PL_QUEUE, p)) { fail("IT CANNOT BE WRITTEN ON THE CARD"); return; }
+        snprintf(l, sizeof l, "THE QUEUE SAVED AS PLAYLIST %s", pl_name(p, nm, sizeof nm));
+        news(l);
+    }
+}
+
+// the PC's playlist, a line at a time onto the card
+static void imp_add(const hist_t *h) { if (pl_add(imp_path, h)) imp_n++; }
+
+// D, , . in a playlist (or the queue): the line out, one up / down
+static void pl_edit_key(int k)
+{
+    int i = cur, at = pl_page * PL_PAGE + i - pl_first;
+    bool movie = i >= 0 && i < n_ent && (ents[i].kind == 'm' || ents[i].kind == 'n' || ents[i].kind == 'y');
+    if (!movie) { fail(k == 'D' ? "D: A MOVIE OF THE LIST" : ", .: A MOVIE OF THE LIST"); return; }
+    bool same = !pl_isq && !strcmp(seq_path, pl_path_);
+    char l[BR_COLS + 1];
+    if (k == 'D')
+    {
+        snprintf(l, sizeof l, "OUT OF THE %s (THE MOVIE STAYS): %.40s", pl_isq ? "QUEUE" : "PLAYLIST", ents[i].name);
+        if (!pl_remove(pl_path_, at)) { fail("IT CANNOT BE TAKEN OUT"); return; }
+        if (same && at < seq_at) seq_at--;
+        list_plist();
+        cur = i < n_ent ? i : n_ent - 1;
+        top = cur / BR_LIST * BR_LIST;
+        news(l);
+        return;
+    }
+    int dir = k == '.' || k == '>' ? 1 : -1, to = at + dir;
+    if (!pl_move(pl_path_, at, dir)) { new_pic = true; return; }       // (the first up, the last down: as it is)
+    if (same) { if (seq_at == at) seq_at = to; else if (seq_at == to) seq_at = at; }
+    pl_page = to / PL_PAGE;
+    list_plist();
+    cur = pl_first + to - pl_page * PL_PAGE;
+    top = cur / BR_LIST * BR_LIST;
+}
+
 static void open_entry(int i)
 {
     if (i < 0 || i >= n_ent) { fail("NOT IN THE LIST"); return; }
     ent_t e = ents[i];
     switch (e.kind)
     {
-    case 'm': case 'n': player = true; browsing = false; play_entry(i); return;
+    case 'm': case 'n':
+    {
+        // from a playlist: the rest of it after this one (the queue's: out of the queue)
+        int at = level == LV_PLIST ? pl_page * PL_PAGE + i - pl_first : -1;
+        if (at >= 0 && !pl_isq) { snprintf(seq_path, sizeof seq_path, "%s", pl_path_); seq_at = at; }
+        else if (level != LV_PLIST) seq_path[0] = 0;
+        player = true;
+        browsing = false;
+        play_entry(i);
+        if (at >= 0 && pl_isq && pl_remove(PL_QUEUE, at)) list_plist();
+        return;
+    }
+    case 'L':                                                       // the playlists (and the queue)
+        pls_from = level;
+        list_playlists();
+        return;
+    case 'q': pl_open(PL_QUEUE, true, LV_PLISTS); return;           // the queue
+    case 'l': pl_open(e.ref, false, level); return;                 // a playlist
+    case 'w': name_edit(ED_NEW, ""); return;                        // a new one: its name
+    case 'r': { char nm[40]; name_edit(ED_RENAME, pl_name(pl_path_, nm, sizeof nm)); return; }
+    case 'S': name_edit(ED_SAVEQ, ""); return;                      // the queue as a playlist: its name
+    case 'Z':                                                       // delete it / clear the queue: asked first
+        pl_ask = true;
+        fail(pl_isq ? "CLEAR THE QUEUE (THE MOVIES STAY)? Y: YES, ANOTHER KEY: NO" : "DELETE THIS PLAYLIST (THE MOVIES STAY)? Y: YES, ANOTHER KEY: NO");
+        return;
+    case 'g':                                                       // a playlist's next / previous page
+        pl_page += e.ref[0] == '+' ? 1 : -1;
+        if (pl_page < 0) pl_page = 0;
+        list_plist();
+        return;
+    case 'k':                                                       // the PC's playlist: copied onto the card
+    {
+        if (!mount()) { fail("NO MICROSD CARD"); return; }
+        if (!pl_path(e.ref, imp_path, sizeof imp_path)) { fail("?"); return; }
+        if (yt_busy()) { fail("THE PC IS BUSY: AGAIN IN A MOMENT"); return; }
+        pl_delete(imp_path);
+        if (!pl_create(imp_path)) { fail("IT CANNOT BE WRITTEN ON THE CARD"); return; }
+        imp_n = 0;
+        if (!yt_plist(e.ref, imp_add)) { fail(yt_error()); return; }
+        imp_wait = true;
+        news("THE PC SENDS THE PLAYLIST ...");
+        return;
+    }
     case 'N':
         if (!pclink_net()) { fail("NO WIFI"); return; }
         if (!media_search(pclink_pc())) { fail(media_error()); return; }
@@ -1019,7 +1458,30 @@ static void open_entry(int i)
         if (!media_enter(e.ref, add_ent)) { waiting = false; fail("TOO DEEP"); }
         return;
     }
-    case 'Y': editing = true; new_pic = true; return;               // the search box
+    case 'Y': ed_for = ED_SEARCH; editing = true; new_pic = true; return;   // the search box
+    case 'J':                                                       // the favourites (the card's file)
+        hist_from = level;
+        hist_which = HIST_FAVS;
+        hist_page = 0;
+        list_history();
+        if (n_ent > 1) { cur = 1; top = 0; }
+        return;
+    case 'H':                                                       // the history (the card's file)
+        hist_which = HIST_PLAYED;
+        hist_from = level;
+        hist_page = 0;
+        list_history();
+        if (n_ent > 1) { cur = 1; top = 0; }
+        return;
+    case 'h':                                                       // its next / previous page
+        hist_page += e.ref[0] == '+' ? 1 : -1;
+        if (hist_page < 0) hist_page = 0;
+        list_history();
+        return;
+    case 'X':                                                       // all of it: asked first
+        clr_ask = true;
+        fail(hist_which == HIST_FAVS ? "CLEAR ALL FAVOURITES (THE MOVIES STAY)? Y: YES, ANOTHER KEY: NO" : "CLEAR THE WHOLE HISTORY (THE MOVIES STAY)? Y: YES, ANOTHER KEY: NO");
+        return;
     case 'W': to_watch = true; return;                              // the MSX's W (the movie stops)
     case 'T':
         // (a movie over the WiFi would take its share: it stops)
@@ -1029,20 +1491,16 @@ static void open_entry(int i)
         new_pic = true;
         return;
     case 'y':
-        // the PC makes it; it plays as soon as it can
+    {
+        int at = level == LV_PLIST ? pl_page * PL_PAGE + i - pl_first : -1;
         if (making && strcmp(make_id, e.ref)) { fail("THE PC IS MAKING ANOTHER"); return; }
-        {
-            char o[64];
-            if (!yo_rate_set) yo_rate = link_usb() ? 3 : 0;
-            snprintf(o, sizeof o, "&r=%d&m=%s&b=%d&k=%d", yo_rates[yo_rate], yo_modes[yo_mode], yo_light, yo_snds[yo_snd]);
-            if (!yt_get(e.ref, o)) { fail(yt_error()); return; }
-        }
-        making = true;
-        make_st = MK_GET;
-        snprintf(make_id, sizeof make_id, "%s", e.ref);
-        snprintf(make_name, sizeof make_name, "%s", e.name);
-        news("ASKING THE PC ...");
+        if (at >= 0 && !pl_isq) { snprintf(seq_path, sizeof seq_path, "%s", pl_path_); seq_at = at; }
+        else if (level != LV_PLIST) seq_path[0] = 0;
+        make_seq = false;
+        make_start(e.ref, e.name);
+        if (at >= 0 && pl_isq && pl_remove(PL_QUEUE, at)) list_plist();
         return;
+    }
     case 'P':                                                       // YouTube's next / previous page
         yt_page += e.ref[0] == '+' ? 1 : -1;
         if (yt_page < 1) yt_page = 1;
@@ -1074,6 +1532,17 @@ static void open_entry(int i)
             for (int k = 0; k < n_ent; k++) if (ents[k].kind == 'c' && (!strcmp(ents[k].name, was) || !strcmp(ents[k].ref, wref))) { cur = k; top = cur / BR_LIST * BR_LIST; break; }
             return;
         }
+        if (level == LV_HIST) { if (hist_from == LV_SOURCES) list_sources(); else list_card(); return; }
+        if (level == LV_PLISTS) { if (pls_from == LV_SOURCES) list_sources(); else list_card(); return; }
+        if (level == LV_PLIST)
+        {
+            // (back where it was opened: the playlists, or the card's folder; the cursor on it)
+            char was[100];
+            snprintf(was, sizeof was, "%s", pl_path_);
+            if (pl_back == LV_CARD) list_card(); else list_playlists();
+            for (int k = 0; k < n_ent; k++) if (!strcmp(ents[k].ref, was)) { cur = k; top = cur / BR_LIST * BR_LIST; break; }
+            return;
+        }
         if (level == LV_SOURCES || level == LV_YT) { if (level == LV_YT) list_sources(); else list_card(); return; }
         if (media_at_top()) { list_sources(); return; }
         { char *sl = strrchr(path_txt, '/'); if (sl && sl > path_txt + 1) sl[-1] = 0; }
@@ -1099,6 +1568,8 @@ void movie_command(int c, uint8_t arg)
     {
         fetch_stop(); media_cancel(); waiting = false; movie_stop();
         player = browsing = helping = to_menu = to_watch = editing = testing = false;
+        ed_for = ED_SEARCH;
+        pick_i = -1;
         wt_stop();
         pt_status[ST_PLAYER] = 0;
         pt_status[ST_PCSCREEN] = 0;
@@ -1131,14 +1602,22 @@ static int neighbour(int dir)
 static void play_entry(int i)
 {
     if (!is_movie(i)) return;
-    if (making && strcmp(ents[i].ref + 1, make_id)) making = false;
-    play_i = i;
-    play_gen = list_gen;
-    ent_t e = ents[i];
+    play_ent(&ents[i], i);
+}
+
+// a movie plays: the list's (i its place) or on its own (i -1: the queue's, a playlist's)
+static void play_ent(const ent_t *src, int i)
+{
+    ent_t e = *src;
+    if (making && strcmp(e.ref + 1, make_id)) making = false;
+    if (i >= 0) { play_i = i; play_gen = list_gen; }
+    else { play_i = -1; play_gen = list_gen - 1; }
     snprintf(play_name, sizeof play_name, "%s", e.name);
     play_vol = e.kind == 'm' ? e.ref[0] - '0' : -1;
     snprintf(play_path, sizeof play_path, "%s", e.kind == 'm' ? e.ref : "");
     play_kind = e.kind;
+    snprintf(play_ref, sizeof play_ref, "%s", e.ref);
+    hist_record(&e);
     if (e.kind == 'm') play_card(&e); else play_net(&e);
 }
 
@@ -1183,6 +1662,182 @@ static void open_browser(void)
 
 static void yt_add(const char *title, const char *id, uint32_t ms) { add_ent(title, id, 'y', 0, ms); }
 
+// ---- the history: what was played (history.c), newest first, a page at a time
+static void hist_ent(const hist_t *h, int i, void *u)
+{
+    (void)i; (void)u;
+    if (n_ent < MAX_ENT) ent_of(h, &ents[n_ent++]);
+}
+
+static void list_history(void)
+{
+    bool favs = hist_which == HIST_FAVS;
+    level = LV_HIST;
+    n_ent = 0;
+    status[0] = 0;
+    add_ent("..", "", 'u', 0, 0);
+    hist_select(hist_which);
+    int total = mount() ? hist_list(hist_page * HIST_PAGE, 0, NULL, NULL) : 0;
+    if (hist_page * HIST_PAGE >= total && hist_page) hist_page = (total - 1) / HIST_PAGE;
+    if (hist_page > 0) add_ent("Previous ones", "-", 'h', 0, 0);
+    if (total) hist_list(hist_page * HIST_PAGE, HIST_PAGE, hist_ent, NULL);
+    if ((hist_page + 1) * HIST_PAGE < total) add_ent(favs ? "More" : "Older ones", "+", 'h', 0, 0);
+    if (total) add_ent(favs ? "Clear all favourites (asks first; the movies stay)" : "Clear the whole history (asks first; the movies stay)", "", 'X', 0, 0);
+    hist_select(HIST_PLAYED);
+    if (favs) snprintf(path_txt, sizeof path_txt, "THE FAVOURITES: %d (* OR 8: ON / OFF, D: OUT)", total);
+    else snprintf(path_txt, sizeof path_txt, "THE HISTORY: %d PLAYED%s", total, total > HIST_PAGE ? (hist_page ? " (OLDER)" : " (THE NEWEST)") : "");
+    list_gen++;
+    publish();
+    if (!mount()) fail(favs ? "NO MICROSD CARD: NO FAVOURITES" : "NO MICROSD CARD: NO HISTORY");
+    else if (!total) news(favs ? "NO FAVOURITES YET: * OR 8 ON A MOVIE (HERE OR WHILE IT PLAYS)" : "NOTHING PLAYED YET");
+}
+
+// a movie's line in the history / the favourites: its kind there and its address
+// (0: not a movie)
+static char ent_key(char kind, const char *ref, char *out, size_t n)
+{
+    if (kind == 'm') { snprintf(out, n, "%s", ref); return 'm'; }
+    if (kind == 'y') { snprintf(out, n, "%s", ref); return 'y'; }
+    if (kind != 'n') return 0;
+    if (ref[0] == '\x02') { snprintf(out, n, "%s", ref + 1); return 'y'; }
+    if (ref[0] == '\x01' || ref[0] == '\x03') { snprintf(out, n, "%s", ref + 1); return 'p'; }
+    if (!strncmp(ref, "http", 4)) { snprintf(out, n, "%s", ref); return 'u'; }
+    return 0;
+}
+
+// a movie that starts: on top of the history (the YouTube preview by its id)
+static void hist_record(const ent_t *e)
+{
+#ifdef PT_NO_HIST_WRITE
+    (void)e;
+    return;                                 // (a test build: nothing written)
+#endif
+    char r[168];
+    char k = ent_key(e->kind, e->ref, r, sizeof r);
+    if (title_on || !k || !mount()) return;
+    hist_select(HIST_PLAYED);
+    hist_note(k, r, e->name, e->ms);
+}
+
+// ---- the favourites (* or 8): a movie in them or out again
+static void fav_mark_one(const hist_t *h, int i, void *u)
+{
+    (void)i; (void)u;
+    char r[168];
+    for (int j = 0; j < n_ent; j++)
+        if (ent_key(ents[j].kind, ents[j].ref, r, sizeof r) == h->kind && !strcmp(r, h->ref)) ents[j].fav = true;
+}
+
+// this list's favourites marked (a star before the name)
+static void fav_mark(void)
+{
+    for (int j = 0; j < n_ent; j++) ents[j].fav = false;
+    if (!mount()) return;
+    hist_select(HIST_FAVS);
+    hist_list(0, FAVS_MAX, fav_mark_one, NULL);
+    hist_select(HIST_PLAYED);
+}
+
+static void fav_toggle(char kind, const char *ref, const char *name, uint32_t ms)
+{
+    char r[168], l[BR_COLS + 1];
+    char k = ent_key(kind, ref, r, sizeof r);
+    if (!k) { fail("* OR 8: ONLY A MOVIE"); player_note("ONLY A MOVIE"); return; }
+    if (!mount()) { fail("NO MICROSD CARD: NO FAVOURITES"); player_note("NO MICROSD CARD"); return; }
+    hist_select(HIST_FAVS);
+    bool was = hist_has(k, r);
+    bool ok = was ? hist_remove(k, r) : hist_note(k, r, name, ms);
+    hist_select(HIST_PLAYED);
+    if (!ok) { fail("THE FAVOURITES CANNOT BE WRITTEN"); player_note("CANNOT BE WRITTEN"); return; }
+    for (int j = 0; j < n_ent; j++)
+    {
+        char rj[168];
+        if (ent_key(ents[j].kind, ents[j].ref, rj, sizeof rj) == k && !strcmp(rj, r)) ents[j].fav = !was;
+    }
+    snprintf(l, sizeof l, "%s: %.56s", was ? "NOT A FAVOURITE ANY MORE" : "A FAVOURITE NOW", name);
+    news(l);
+    player_note(was ? "NOT A FAVOURITE" : "A FAVOURITE NOW");
+    if (level == LV_HIST && hist_which == HIST_FAVS && was) { int c = cur; list_history(); cur = c < n_ent ? c : n_ent - 1; top = cur / BR_LIST * BR_LIST; }
+    new_pic = true;
+}
+
+// G: a YouTube preview kept on the PC (moved from its History into its movie folder):
+// the one that plays or is made (by its id), or one of History's
+// the YouTube id of a movie (a preview that plays: "\x02ID", a search's or the history's
+// line: ID), "" none
+static const char *yt_id_of(char kind, const char *ref)
+{
+    if (kind == 'n' && ref[0] == '\x02') return ref + 1;
+    if (kind == 'y') return ref;
+    return "";
+}
+
+// kept: marked so in the history and in this list
+static void mark_kept(const char *id)
+{
+    if (mount()) { hist_select(HIST_PLAYED); hist_kept('y', id); }
+    for (int i = 0; i < n_ent; i++) if (!strcmp(yt_id_of(ents[i].kind, ents[i].ref), id)) ents[i].kept = true;
+    new_pic = true;
+}
+
+static void keep_send(char kind, const char *ref, const char *name)
+{
+    bool ok;
+    const char *id = yt_id_of(kind, ref);
+    if (keep_wait || yt_busy()) { fail("THE PC IS BUSY: AGAIN IN A MOMENT"); player_note("THE PC IS BUSY: AGAIN"); return; }
+    if (id[0]) ok = yt_keep(id);
+    else if (kind == 'n' && ref[0] == '\x03' && !strncmp(ref + 1, "History/", 8)) ok = yt_keep_path(ref + 1);
+    else return;
+    if (!ok) { fail(yt_error()); player_note(yt_error()); return; }
+    keep_wait = true;
+    snprintf(keep_name, sizeof keep_name, "%s", name);
+    snprintf(keep_ref, sizeof keep_ref, "%s", ref);
+    news("THE PC KEEPS IT ...");
+}
+
+// G: a YouTube preview kept on the PC (moved from its History into its movie folder). The
+// PC moves it once nothing reads it any more (it stopped, ended or another started) and
+// it is made; asked at once, or as soon as the PC is free (park_id)
+static void keep_movie(char kind, const char *ref, const char *name)
+{
+    const char *id = yt_id_of(kind, ref);
+    if (!id[0] && !(kind == 'n' && ref[0] == '\x03' && !strncmp(ref + 1, "History/", 8)))
+    {
+        const char *w = kind == 'm' ? "IT IS ON THE CARD ALREADY" : kind == 'n' ? "IT IS KEPT ALREADY (PC OR SERVER)" : "G: ONLY A MOVIE";
+        fail(w);
+        player_note(kind == 'm' || kind == 'n' ? "KEPT ALREADY" : "G: ONLY A MOVIE");
+        return;
+    }
+    if (id[0] && (keep_wait || yt_busy()))
+    {
+        snprintf(park_id, sizeof park_id, "%s", id);
+        snprintf(keep_name, sizeof keep_name, "%s", name);
+        mark_kept(id);
+        news("KEPT: THE PC MOVES IT WHEN IT STOPS PLAYING");
+        player_note("KEPT WHEN IT STOPS");
+        return;
+    }
+    keep_send(kind, ref, name);
+}
+
+// a parked keep: now that the PC is free to be asked
+static void park_poll(void)
+{
+    if (!park_id[0] || keep_wait || yt_busy()) return;
+    char id[24];
+    snprintf(id, sizeof id, "%s", park_id);
+    park_id[0] = 0;
+    keep_send('y', id, keep_name);
+}
+
+// the player's G: the movie that plays (or the one the PC makes for it)
+static void keep_playing(void)
+{
+    if (player && (open_ || starting)) keep_movie(play_kind, play_ref, play_name);
+    else if (making) keep_movie('y', make_id, make_name);
+    else { fail("G: NOTHING PLAYS"); player_note("G: NOTHING PLAYS"); }
+}
+
 static void search(void)
 {
     editing = false;
@@ -1204,13 +1859,16 @@ static void search(void)
     news("THE PC SEARCHES ...");
 }
 
+static void name_done(void);
 static void edit_key(int k)
 {
-    size_t n = strlen(edit);
-    if (k == 0x0D) { yt_page = 1; search(); }
-    else if (k == 0x1B) editing = false;
-    else if (k == 0x08) { if (n) edit[n - 1] = 0; }
-    else if (k >= 0x20 && k < 0x7F && n + 1 < sizeof edit) { edit[n] = (char)k; edit[n + 1] = 0; }
+    // YouTube's search, or a playlist's name (ed_for)
+    char *b = ed_for ? ed_name : edit;
+    size_t cap = ed_for ? sizeof ed_name : sizeof edit, n = strlen(b);
+    if (k == 0x0D) { if (ed_for) name_done(); else { yt_page = 1; search(); } }
+    else if (k == 0x1B) { editing = false; ed_for = ED_SEARCH; }
+    else if (k == 0x08) { if (n) b[n - 1] = 0; }
+    else if (k >= 0x20 && k < 0x7F && n + 1 < cap) { b[n] = (char)k; b[n + 1] = 0; }
     new_pic = true;
 }
 
@@ -1256,6 +1914,79 @@ static void go_picoamp(void)
 #endif
 }
 
+// ---- the covers (C): the list's YouTube videos
+static bool cov_item(int i, const char **id, const char **name, bool *fav, uint32_t *ms)
+{
+    if (i < 0 || i >= cov_n) return false;
+    const ent_t *e = &ents[cov_ix[i]];
+    *id = e->kind == 'y' ? e->ref : e->ref + 1;
+    *name = e->name;
+    *fav = e->fav;
+    *ms = e->ms;
+    return true;
+}
+
+static void covers_open(void)
+{
+    cov_n = 0;
+    int at = 0;
+    for (int i = 0; i < n_ent; i++)
+        if (ents[i].kind == 'y' || (ents[i].kind == 'n' && ents[i].ref[0] == '\x02'))
+        {
+            if (i <= cur) at = cov_n;
+            cov_ix[cov_n++] = i;
+        }
+    if (!cov_n) { fail("C: NO YOUTUBE VIDEOS IN THIS LIST"); new_pic = true; return; }
+    if (!pclink_pc()[0]) { fail("C: THE PC'S ADDRESS FIRST (? T A)"); new_pic = true; return; }
+    if (!cov_open(cov_n, at, cov_item)) { fail("C: NO MEMORY FOR THE COVERS NOW"); new_pic = true; return; }
+    new_pic = true;
+}
+
+static void covers_close(void)
+{
+    if (!cov_on()) return;
+    int s = cov_sel();
+    if (s >= 0 && s < cov_n) { cur = cov_ix[s]; top = cur / BR_LIST * BR_LIST; }
+    cov_close();
+    new_pic = true;
+}
+
+static void covers_key(int k)
+{
+    if (k >= 'a' && k <= 'z') k -= 32;
+    if (pick_key(k)) { cov_word(status); return; }
+    int a = cov_key(k), s = cov_sel();
+    const ent_t *e = s >= 0 && s < cov_n ? &ents[cov_ix[s]] : NULL;
+    if (e && (k == 'U' || k == 'I'))
+    {
+        // U up next (the queue), I into a playlist (I again: another, ENTER: yes)
+        if (k == 'U') queue_add(e); else pick_start(cov_ix[s]);
+        cov_word(status);
+        return;
+    }
+    switch (a)
+    {
+    case COV_CLOSE: covers_close(); return;
+    case COV_PLAY:
+        if (!e) return;
+        covers_close();
+        open_entry(cur);
+        return;
+    case COV_FAV:
+        if (!e) return;
+        fav_toggle(e->kind, e->ref, e->name, e->ms);
+        cov_refresh();
+        cov_word(status);
+        return;
+    case COV_KEEP:
+        if (!e) return;
+        keep_movie(e->kind, e->ref, e->name);
+        cov_word(status);
+        return;
+    default: new_pic = true; return;
+    }
+}
+
 static void browser_key(int k)
 {
     if (editing) { edit_key(k); return; }
@@ -1268,10 +1999,91 @@ static void browser_key(int k)
         new_pic = true;
         return;
     }
+    if (pick_key(k)) { new_pic = true; return; }
+    if (pl_ask)
+    {
+        // DELETE THIS PLAYLIST / CLEAR THE QUEUE? Y: yes, any other key no
+        pl_ask = false;
+        status[0] = 0;
+        if (k == 'Y')
+        {
+            char l[BR_COLS + 1], nm[48];
+            if (!pl_delete(pl_path_)) fail("IT CANNOT BE DELETED");
+            else if (pl_isq) { list_plist(); news("THE QUEUE IS EMPTY NOW (THE MOVIES STAY)"); }
+            else
+            {
+                if (!strcmp(seq_path, pl_path_)) seq_path[0] = 0;
+                if (!strcmp(last_pick, pl_path_)) last_pick[0] = 0;
+                snprintf(l, sizeof l, "PLAYLIST %s DELETED (THE MOVIES STAY)", pl_name(pl_path_, nm, sizeof nm));
+                if (pl_back == LV_CARD) list_card(); else list_playlists();
+                news(l);
+            }
+        }
+        new_pic = true;
+        return;
+    }
+    if (n_ent && !waiting && (k == 'U' || k == 'I') && !(level == LV_YT && yt_wait))
+    {
+        if (k == 'U') queue_add(&ents[cur]); else pick_start(cur);
+        new_pic = true;
+        return;
+    }
+    if (level == LV_PLIST && n_ent && (k == 'D' || k == ',' || k == '.' || k == '<' || k == '>'))
+    {
+        pl_edit_key(k);
+        new_pic = true;
+        return;
+    }
+    if (clr_ask)
+    {
+        // CLEAR THE WHOLE HISTORY? Y: yes, any other key no
+        clr_ask = false;
+        status[0] = 0;
+        hist_select(hist_which);
+        bool cl = k == 'Y' && hist_clear();
+        hist_select(HIST_PLAYED);
+        if (k == 'Y') { if (cl) { hist_page = 0; list_history(); news(hist_which == HIST_FAVS ? "NO FAVOURITES NOW (THE MOVIES STAY)" : "THE HISTORY IS EMPTY NOW (THE MOVIES STAY)"); } else fail("IT CANNOT BE CLEARED"); }
+        new_pic = true;
+        return;
+    }
+    if (k == 'D' && level == LV_HIST && n_ent)
+    {
+        // out of the history (only the line: the movie stays)
+        const ent_t *e = &ents[cur];
+        if (e->kind != 'm' && e->kind != 'n' && e->kind != 'y') { fail("D: A MOVIE OF THE HISTORY"); new_pic = true; return; }
+        char kind = e->src ? e->src : e->kind, r[168];
+        snprintf(r, sizeof r, "%s", kind == 'y' ? yt_id_of(e->kind, e->ref) : e->kind == 'n' && e->ref[0] == '\x03' ? e->ref + 1 : e->ref);
+        char l[BR_COLS + 1];
+        snprintf(l, sizeof l, "%s (THE MOVIE STAYS): %.40s", hist_which == HIST_FAVS ? "OUT OF THE FAVOURITES" : "OUT OF THE HISTORY", e->name);
+        int c = cur;
+        hist_select(hist_which);
+        bool rm = hist_remove(kind, r);
+        hist_select(HIST_PLAYED);
+        if (!rm) { fail("IT CANNOT BE TAKEN OUT"); new_pic = true; return; }
+        list_history();
+        cur = c < n_ent ? c : n_ent - 1;
+        top = cur / BR_LIST * BR_LIST;
+        news(l);
+        return;
+    }
+    if (k == 'C' && n_ent && !waiting) { covers_open(); return; }
+    if ((k == '*' || k == '8') && n_ent && !waiting)
+    {
+        const ent_t *e = &ents[cur];
+        fav_toggle(e->kind, e->ref, e->name, e->ms);
+        return;
+    }
+    if (k == 'G' && n_ent && !waiting && !yt_wait)
+    {
+        const ent_t *e = &ents[cur];
+        keep_movie(e->kind, e->ref, e->name);
+        new_pic = true;
+        return;
+    }
     if (k == 'D' && n_ent && !waiting && !yt_wait && !del_wait)
     {
         const ent_t *e = &ents[cur];
-        if (e->kind == 'm' || (e->kind == 'n' && e->ref[0] == '\x01'))
+        if (e->kind == 'm' || (e->kind == 'n' && (e->ref[0] == '\x01' || e->ref[0] == '\x03')))
         {
             char l[BR_COLS + 1];
             del_i = cur;
@@ -1288,7 +2100,7 @@ static void browser_key(int k)
         if (k == 'R') { yo_rate = (yo_rate + 1) % 4; yo_rate_set = true; }
         else if (k == 'V') yo_mode = (yo_mode + 1) % 3;
         else if (k == 'L') yo_light = yo_light >= 3 ? -2 : yo_light + 1;
-        else if (k == 'S') yo_snd = (yo_snd + 1) % 3;
+        else if (k == 'S') { if (!yo_snd_set) yo_snd = link_usb() ? 2 : 0; yo_snd = (yo_snd + 1) % 3; yo_snd_set = true; }
         else if (k == 'N' || k == 'P')
         {
             for (int i = 0; i < n_ent; i++)
@@ -1327,6 +2139,12 @@ void movie_key(int k)
 {
     if (!player) return;
     if (title_on || title_wait) { title_wait = false; title_end(); return; }     // (any key: on to the app)
+    if (cov_on())
+    {
+        // the covers' keys; the player's SPACE + - M go on to it (the movie that plays)
+        int u = k >= 'a' && k <= 'z' ? k - 32 : k;
+        if (u != ' ' && u != '+' && u != '=' && u != '-' && u != 'M') { covers_key(k); return; }
+    }
     if (testing)
     {
         int u = k >= 'a' && k <= 'z' ? k - 32 : k;
@@ -1340,7 +2158,8 @@ void movie_key(int k)
         int u = k >= 'a' && k <= 'z' ? k - 32 : k;
         if (u == 0x1B || u == '?' || u == 'X' || u == 0x0D) { helping = false; new_pic = true; return; }
         if (u == 'T') { helping = false; to_menu = true; return; }
-        if (u == 0x1C || u == 0x1D || u == 0x1F || u == 0x1E) { help_page ^= 1; new_pic = true; return; }
+        if (u == 0x1C || u == 0x1F) { help_page = (help_page + 1) % 3; new_pic = true; return; }
+        if (u == 0x1D || u == 0x1E) { help_page = (help_page + 2) % 3; new_pic = true; return; }
         if (u != ' ' && u != '+' && u != '=' && u != '-' && u != 'M') return;
     }
     else if (browsing)
@@ -1356,7 +2175,22 @@ void movie_key(int k)
     case '?': helping = true; break;
     case 0x1B: open_browser(); break;       // ESC: the browser too (the menu: ? then T, or X)
     case ' ':
-        if (stopped() || ended) { if (play_gen != list_gen) find_playing(); if (play_gen == list_gen) play_entry(play_i); break; }   // (at the end: from the start)
+        if (stopped() || ended)
+        {
+            // (at the end: from the start; one on its own, a playlist's: by what it was)
+            if (play_gen != list_gen) find_playing();
+            if (play_gen == list_gen) play_entry(play_i);
+            else if (play_ref[0] && (play_kind == 'm' || play_kind == 'n'))
+            {
+                ent_t e;
+                memset(&e, 0, sizeof e);
+                e.kind = play_kind;
+                snprintf(e.ref, sizeof e.ref, "%s", play_ref);
+                snprintf(e.name, sizeof e.name, "%s", play_name);
+                play_ent(&e, -1);
+            }
+            break;
+        }
         if (!open_) break;
         paused = !paused;
         if (have_snd && (!snd_inside || snd_opened)) snd_pause(paused);
@@ -1364,7 +2198,15 @@ void movie_key(int k)
         else clk_t0 = plat_ms() - clk_paused;
         break;
     case 'S': movie_stop(); paused = false; ended = false; have_pic = false; new_pic = true; break;
-    case 'N': case 'P': { int j = neighbour(k == 'N' ? 1 : -1); if (j >= 0) play_entry(j); break; }
+    case 'N': case 'P':
+    {
+        // the queue's, the playlist's that plays, else the list's
+        if (making && make_seq) break;
+        if (up_next(k == 'N' ? 1 : -1) >= 0) break;
+        int j = neighbour(k == 'N' ? 1 : -1);
+        if (j >= 0) play_entry(j);
+        break;
+    }
     case 0x1C: case '.': if (open_) seek_to(clock_ms() + 10000); break;
     case 0x1D: case ',': if (open_) seek_to(clock_ms() - 10000); break;
     case 0x1E: case '+': case '=': set_volume(volume + 5); break;
@@ -1378,7 +2220,21 @@ void movie_key(int k)
     case 'B': bg_i = (uint8_t)((bg_i + 1) % sizeof bgs); break;
     case 'K': countdown = !countdown; break;
     case 'A': go_picoamp(); break;
+    case 'G': keep_playing(); break;
+    case '*': case '8':
+        if (player && (open_ || starting)) fav_toggle(play_kind, play_ref, play_name, total_ms);
+        else if (making) fav_toggle('y', make_id, make_name, 0);
+        else { fail("* OR 8: NOTHING PLAYS"); player_note("NOTHING PLAYS"); }
+        break;
     default: return;
+    }
+    if (cov_on())
+    {
+        // (a word about it at the covers' bottom)
+        char w[48];
+        if (k == ' ') snprintf(w, sizeof w, "%s", !open_ ? "NOTHING PLAYS" : paused ? "PAUSE" : "PLAY");
+        else snprintf(w, sizeof w, "VOLUME %d%s", volume, mute ? " (MUTE)" : "");
+        cov_word(w);
     }
     new_pic = true;
 }
@@ -1389,6 +2245,13 @@ void movie_click(int b, int x, int y, int mode)
 {
     if (!player) return;
     if (title_on || title_wait) { title_wait = false; title_end(); return; }
+    if (cov_on())
+    {
+        if (b == 2) { covers_key(0x1B); return; }
+        if (mode == VM_PC8 && cov_click(x, y) == COV_PLAY) covers_key(0x0D);
+        new_pic = true;
+        return;
+    }
     if (mode == VM_BROWSE)
     {
         int row = (y - 2) / 8, col = x * 2 / 6;
@@ -1457,6 +2320,57 @@ void movie_click(int b, int x, int y, int mode)
 static void yt_step(uint32_t now)
 {
     if (yt_state() == YT_BUSY) return;
+    if (keep_wait)
+    {
+        keep_wait = false;
+        if (yt_state() == YT_FAILED) { fail(yt_error()); player_note(yt_error()); return; }
+        char l[BR_COLS + 1];
+        const char *nm = yt_kept();
+        { const char *kid = yt_id_of(keep_ref[0] == '\x02' ? 'n' : keep_ref[0] == '\x03' ? 'p' : 'y', keep_ref); if (kid[0]) mark_kept(kid); }
+        if (!nm[0]) { snprintf(l, sizeof l, "KEPT: THE PC MOVES IT WHEN IT STOPS PLAYING: %.30s", keep_name); news(l); player_note("KEPT WHEN IT STOPS"); return; }
+        player_note("KEPT ON THE PC");
+        // in the movie folder now: its address there (it may play on, and seek)
+        char r[168];
+        snprintf(r, sizeof r, "\x03%s", nm);
+        if (keep_ref[0] == '\x03')
+        {
+            for (int i = 0; i < n_ent; i++) if (ents[i].kind == 'n' && !strcmp(ents[i].ref, keep_ref)) snprintf(ents[i].ref, sizeof ents[i].ref, "%s", r);
+            if (!strcmp(play_ref, keep_ref)) { snprintf(play_ref, sizeof play_ref, "%s", r); if (is_net) media_movie_url(r, net_url, sizeof net_url); }
+        }
+        snprintf(l, sizeof l, "KEPT ON THE PC (ITS MOVIE FOLDER): %.40s", nm);
+        news(l);
+        return;
+    }
+    if (pls_wait)
+    {
+        // the PC's playlists: there (pc_pls_add), or none (an older PicoAmp: quietly)
+        pls_wait = false;
+        new_pic = true;
+        return;
+    }
+    if (imp_wait)
+    {
+        imp_wait = false;
+        if (yt_state() == YT_FAILED) { fail(yt_error()); return; }
+        char l[BR_COLS + 1], nm[48];
+        int skipped = yt_skipped();
+        pl_open(imp_path, false, LV_PLISTS);
+        snprintf(l, sizeof l, "ONTO THE CARD: %.30s (%d%s)", pl_name(imp_path, nm, sizeof nm), pl_list(imp_path, 0, 0, NULL, NULL), skipped ? ", SOME SKIPPED: NOT FOR PICOTUBE" : "");
+        news(l);
+        return;
+    }
+    if (hist_wait)
+    {
+        hist_wait = false;
+        if (yt_state() == YT_FAILED) { fail(yt_error()); return; }
+        status[0] = 0;
+        cur = n_ent > 1 ? 1 : 0;
+        top = 0;
+        publish();
+        if (n_ent < 2) news("NO PREVIEWS YET: A YOUTUBE VIDEO PLAYS AS ONE FIRST");
+        new_pic = true;
+        return;
+    }
     if (del_wait)
     {
         del_wait = false;
@@ -1499,7 +2413,8 @@ static void yt_step(uint32_t now)
     if (make_st == MK_GET)
     {
         // the answer to get: "ok", or why not
-        if (yt_state() == YT_FAILED) { making = false; fail(yt_error()); return; }
+        if (yt_state() == YT_FAILED) { making = false; fail(yt_error()); if (make_seq) { make_seq = false; end_try = -2; } return; }
+        make_old = !yt_preview();
         make_st = MK_WAIT;
         make_poll = now - 1000u;
         return;
@@ -1514,12 +2429,13 @@ static void yt_step(uint32_t now)
     make_poll = now;
     if (yt_state() == YT_FAILED) return;                // (asked again in a second)
     const yt_status_t *y = yt_status();
-    if (!strcmp(y->phase, "failed")) { making = false; fail(y->msg[0] ? y->msg : "THE PC COULD NOT MAKE IT"); return; }
+    if (!strcmp(y->phase, "failed")) { making = false; fail(y->msg[0] ? y->msg : "THE PC COULD NOT MAKE IT"); if (make_seq) { make_seq = false; end_try = -2; } return; }
     if (!y->ready)
     {
         char l[BR_COLS + 1];
         const char *what = !strcmp(y->phase, "fetch") ? "FETCHES IT" : !strcmp(y->phase, "sound") ? "MAKES ITS SOUND" : "MAKES THE MOVIE";
-        snprintf(l, sizeof l, "THE PC %s: %d%%  %.50s", what, y->pct < 0 ? 0 : y->pct, make_name);
+        if (make_old) snprintf(l, sizeof l, "OLD PICOAMP.EXE (NO HISTORY)! THE PC %s: %d%%", what, y->pct < 0 ? 0 : y->pct);
+        else snprintf(l, sizeof l, "THE PC %s: %d%%  %.50s", what, y->pct < 0 ? 0 : y->pct, make_name);
         news(l);
         return;
     }
@@ -1527,12 +2443,27 @@ static void yt_step(uint32_t now)
     making = false;
     int i = 0;
     while (i < n_ent && !(ents[i].kind == 'y' && !strcmp(ents[i].ref, make_id))) i++;
-    if (i == n_ent && !add_ent(make_name, make_id, 'y', 0, y->ms)) { fail("THE LIST IS FULL"); return; }
+    status[0] = 0;
+    player = true;
+    if (i == n_ent || make_seq)
+    {
+        // (not in the browser's list, or the queue's / a playlist's: on its own)
+        ent_t e;
+        memset(&e, 0, sizeof e);
+        e.kind = 'n';
+        snprintf(e.ref, sizeof e.ref, "\x02%s", make_id);
+        snprintf(e.name, sizeof e.name, "%s", make_name);
+        e.ms = y->ms;
+        bool b = browsing && make_seq;              // (the queue's next: the browser stays)
+        make_seq = false;
+        if (!b) browsing = false;
+        play_ent(&e, -1);
+        if (i < n_ent && ents[i].kind == 'y') { snprintf(ents[i].ref, sizeof ents[i].ref, "\x02%s", make_id); ents[i].kind = 'n'; if (y->ms) ents[i].ms = y->ms; }
+        return;
+    }
     snprintf(ents[i].ref, sizeof ents[i].ref, "\x02%s", make_id);
     ents[i].kind = 'n';
     if (y->ms) ents[i].ms = y->ms;
-    status[0] = 0;
-    player = true;
     browsing = false;
     play_entry(i);
 }
@@ -1544,6 +2475,8 @@ void movie_poll(uint32_t now)
     if (title_wait && now - title_t0 >= 600u) { title_wait = false; play_title(); title_t0 = now; }
     if (title_on && open_ && ((total_ms && clock_ms() >= (int32_t)total_ms) || now - title_t0 > total_ms + 2500u)) title_end();
     link_card_answer = card_answer;                 // (PicoAmp's questions about the card)
+    park_poll();
+    cov_poll();
     fetch_poll(now);
     media_poll();
     ns_poll();
@@ -1563,7 +2496,7 @@ void movie_poll(uint32_t now)
     // the screen the MSX shows: the browser (SCREEN 7), the movie's (5 or 8), the
     // player without one (8); FFh: back to its menu (Q)
     if (player)
-        pt_status[ST_PCSCREEN] = to_amp ? 0xFD : to_menu ? 0xFF : to_watch ? 0xFE : (browsing || helping || testing) ? 7 : (open_ || starting) ? (uint8_t)screen : 8;
+        pt_status[ST_PCSCREEN] = to_amp ? 0xFD : to_menu ? 0xFF : to_watch ? 0xFE : cov_on() ? 8 : (browsing || helping || testing) ? 7 : (open_ || starting) ? (uint8_t)screen : 8;
     pva_viz_poll(open_ && !paused && have_snd);
     if (!open_) return;
     if (have_snd) snd_pump();
@@ -1591,6 +2524,9 @@ void movie_poll(uint32_t now)
         else if (now - still_at > 2000u) ended = true;
     }
     if (ended && title_on) { title_end(); return; }
+    // the end: the queue's next, else the playlist's that plays (up_next)
+    if (ended && !making && end_try == -2) end_try = up_next(1);
+    if (ended && end_try != -1) return;
     if (ended && play_gen != list_gen) find_playing();
     if (eof && have_snd && snd_inside && !snd_opened) ended = true;
     if (ended && play_gen == list_gen)
@@ -1658,6 +2594,7 @@ static void player_state(ui_state *u, uint32_t now)
     // what it is: from where, the pictures a second in and shown (the network: how full its buffer is)
     if (is_net) snprintf(u->info, sizeof u->info, "NET %u/%u FPS B%u%%", (in_fps10 + 5) / 10, (pt_fps10(now) + 5) / 10, (unsigned)(ns_avail() * 100u / NS_RING));
     else snprintf(u->info, sizeof u->info, "SD %u/%u FPS", (in_fps10 + 5) / 10, (pt_fps10(now) + 5) / 10);
+    if (note[0] && now - note_t < 4000u) snprintf(u->info, sizeof u->info, "%s", note);
     if (title_on || title_wait) { snprintf(u->info, sizeof u->info, "BY JZZY & CLAUDE"); if (title_wait) snprintf(u->title, sizeof u->title, "MSX Music Video"); }
     u->knob = total_ms ? (uint8_t)((uint64_t)(uint32_t)t * 236u / total_ms) : 0;
     if (open_ && have_snd)
@@ -1707,7 +2644,7 @@ static const char *const help_txt[] = {
     "\x02THE PLAYER (PICOAMP'S KEYS)",
     "  SPACE  PLAY / PAUSE    S  STOP    N P  NEXT / PREVIOUS    , .  10 S BACK / ON",
     "  + -  VOLUME    M  MUTE    H  SHUFFLE    R  REPEAT    E  EQUALIZER PRESET",
-    "  V  SPECTRUM / SCOPE / NONE    X  DARK    B  BACKGROUND    K  COUNT DOWN",
+    "  V  SPECTRUM/SCOPE/NONE   X  DARK   B  BACKGROUND   K  COUNTDOWN   * 8  FAVOURITE",
     "  O ESC  THE MOVIES (THE BROWSER)    ?  THIS PAGE    AT A MOVIE'S END: THE NEXT",
 #ifdef PICOTUBE_DUAL
     "  A  PICOAMP (THE CARTRIDGE STARTS AGAIN AS PICOAMP; THE MSX RESETS)",
@@ -1715,17 +2652,17 @@ static const char *const help_txt[] = {
     "",
     "\x02THE BROWSER",
     "  UP DOWN  THE CURSOR    LEFT RIGHT  A PAGE    ENTER  OPEN / PLAY    BS  BACK, UP",
-    "  F  PICOAMP'S NEW MOVIES NOW    D  DELETE (THE CARD, OR THE PC'S RECYCLE BIN)",
+    "  F  PICOAMP'S NEW MOVIES NOW    D  DELETE (CARD, PC'S BIN; IN THE LISTS: THE LINE)",
     "  ESC  THE PLAYER (THE MOVIE GOES ON)    THE CARD: .. UP TO ITS TOP, ITS FOLDERS",
-    "  NETWORK: YOUTUBE (WORDS, A LINK, OR NOTHING: THE PC'S CLIPBOARD),",
-    "  THE PC'S SCREEN, THE WIFI TEST",
+    "  TOP: NETWORK (YOUTUBE: WORDS, A LINK, NOTHING = CLIPBOARD), FAVOURITES, HISTORY,",
+    "  PLAYLISTS    U  UP NEXT (THE QUEUE)    I  INTO A PLAYLIST (HELP PAGE 3)",
+    "  THE PC'S SCREEN, THE WIFI TEST    G  KEEP A PREVIEW (MOVED WHEN IT STOPS)",
     "",
     "\x02THE MOUSE (EITHER PORT)",
     "  CLICK: THE BOTTOM ROW, SHF REP EQ VOL, THE VOLUME BLOCKS, THE SEEK BAR",
     "  THE TIME: COUNT DOWN    THE TITLE: THE BROWSER    THE PICTURE: PAUSE",
     "  THE SPECTRUM: V    THE RIGHT BUTTON: THE BROWSER / BACK    ? X: AT THE TOP",
     "  THE BROWSER: CLICK TO CHOOSE, AGAIN TO OPEN",
-    "",
     "\x02THE MENU (T HERE, OR THE PLAYER'S X): THE MOVIE STOPS",
     "  W  WATCH THE PC (PICOAMP FOR WINDOWS)    A  THE PC'S ADDRESS",
     "  1  SPEED TEST (EVERY BYTE CHECKED)    2-5  TEST VIDEOS    F ESC  THE PLAYER",
@@ -1740,28 +2677,50 @@ static const char *const help_txt2[] = {
     "  ON THE CARD A MOVIE NEEDS NO WIFI AT ALL (PICOAMP'S LIST FOR THE CARD, F HERE).",
     "",
     "\x02YOUTUBE: THE CHOICES IN ITS LIST (FOR THE NEXT MOVIE THE PC MAKES)",
-    "  R  THE LIMIT: 64, 48, 32 KB/S OR MAX (THE USB CABLE: MAX AT FIRST)",
+    "  R  THE LIMIT: 64, 48, 32 KB/S OR MAX (THE USB CABLE: MAX AND SOUND 128 AT FIRST)",
     "  V  SCREEN 8 128 X 106, SCREEN 5 128 X 106, SCREEN 5 LARGE 192 X 144",
     "  L  THE LIGHT: -2 (DARKER) TO +3 (LIGHTER)    S  THE SOUND: 96, 64 OR 128 KBIT/S",
-    "  N P  THE NEXT / PREVIOUS 15 RESULTS",
-    "  IT STARTS WHILE THE PC STILL MAKES IT (NO SEEKING UNTIL IT IS DONE); IT STAYS",
-    "  IN PICOAMP'S MOVIE FOLDER (NETWORK, PICOAMP ON THE PC).",
+    "  N P  THE NEXT / PREVIOUS 15 RESULTS    C  THE COVERS (SCREEN 8, 9 A PAGE)",
+    "  IT STARTS WHILE THE PC STILL MAKES IT (NO SEEKING UNTIL IT IS DONE). A PREVIEW:",
+    "  THE PC KEEPS THE LAST 5 (HISTORY); G KEEPS ONE IN ITS MOVIE FOLDER FOR GOOD.",
     "",
     "\x02" "DELETING (D)",
     "  ON THE CARD: GONE. ON THE PC: INTO ITS RECYCLE BIN. Y CONFIRMS, ANOTHER KEY NOT.",
     "",
-    "\x03PICOTUBE 1.8 - THE MOVIES: PICOAMP FOR WINDOWS (Y), OR TOOLS/PTV_CONVERT.PY",
+    "\x03PICOTUBE 1.13 - THE MOVIES: PICOAMP FOR WINDOWS (Y), OR TOOLS/PTV_CONVERT.PY",
+};
+
+static const char *const help_txt3[] = {
+    "\x02THE QUEUE: UP NEXT",
+    "  U ON A MOVIE (A LIST, THE HISTORY, YOUTUBE'S, THE COVERS): INTO THE QUEUE.",
+    "  AT A MOVIE'S END (OR N) THE QUEUE'S FIRST PLAYS, AND IS TAKEN OUT OF IT.",
+    "  PLAYLISTS > THE QUEUE: ITS ORDER (, . MOVE, D OUT), SAVED AS A PLAYLIST.",
+    "",
+    "\x02PLAYLISTS (ON THE CARD: /PICOTUBE/LISTS, M3U FILES)",
+    "  I ON A MOVIE: INTO WHICH? I AGAIN: THE NEXT PLAYLIST (OR A NEW ONE),",
+    "  ENTER: INTO IT, ESC: NOT. THE ONE CHOSEN LAST IS OFFERED FIRST.",
+    "  ENTER IN A PLAYLIST: IT PLAYS FROM THERE ON, ONE AFTER ANOTHER (H SHUFFLES,",
+    "  R REPEATS). N P IN THE PLAYER: ITS NEXT / PREVIOUS. THE QUEUE GOES FIRST.",
+    "  IN A PLAYLIST:  , .  ONE UP / DOWN    D  OUT (THE MOVIE STAYS)",
+    "  ITS LAST LINES: RENAME IT, DELETE IT (ASKS FIRST)",
+    "",
+    "\x02IMPORT",
+    "  .M3U AND .M3U8 FILES ANYWHERE ON THE CARD OPEN AS PLAYLISTS (THE CARD'S",
+    "  .PTV MOVIES, YOUTUBE LINKS, A SERVER'S ADDRESSES; THE REST IS SKIPPED).",
+    "  THE PC'S: PICOAMP'S VIDEOS\\PICOTUBE\\PLAYLISTS (ITS .PTV MOVIES, YOUTUBE",
+    "  LINKS) SHOW AT THE PLAYLISTS' END: ENTER COPIES ONE ONTO THE CARD.",
 };
 
 static void help_row(int y, br_row *r)
 {
     row_clear(r);
-    if (y == 0) { title_bar(r, help_page ? "HELP 2 OF 2: THE QUALITY, YOUTUBE" : "HELP 1 OF 2: THE KEYS", NULL); return; }
-    if (y == 25) { br_put(r, 1, "LEFT RIGHT  THE OTHER PAGE     ESC ? X  CLOSE     T  THE MENU", P_GREY_L, 83); return; }
+    static const char *const ttl[] = { "HELP 1 OF 3: THE KEYS", "HELP 2 OF 3: THE QUALITY, YOUTUBE", "HELP 3 OF 3: THE QUEUE, PLAYLISTS" };
+    if (y == 0) { title_bar(r, ttl[help_page], NULL); return; }
+    if (y == 25) { br_put(r, 1, "LEFT RIGHT  THE OTHER PAGES     ESC ? X  CLOSE     T  THE MENU", P_GREY_L, 83); return; }
     int k = y - 2;
-    int n = help_page ? (int)(sizeof help_txt2 / sizeof *help_txt2) : (int)(sizeof help_txt / sizeof *help_txt);
+    int n = help_page == 2 ? (int)(sizeof help_txt3 / sizeof *help_txt3) : help_page ? (int)(sizeof help_txt2 / sizeof *help_txt2) : (int)(sizeof help_txt / sizeof *help_txt);
     if (k < 0 || k >= n) return;
-    const char *t = help_page ? help_txt2[k] : help_txt[k];
+    const char *t = help_page == 2 ? help_txt3[k] : help_page ? help_txt2[k] : help_txt[k];
     uint8_t c = P_WHITE;
     if (*t == 2) { c = P_YELLOW; t++; }
     else if (*t == 3) { c = P_GREEN; t++; }
@@ -1859,6 +2818,7 @@ static void browser_row(int y, br_row *r)
         // YouTube: PicoTube's choices for the movie the PC makes
         char l[BR_COLS + 1];
         if (!yo_rate_set) yo_rate = link_usb() ? 3 : 0;
+        if (!yo_snd_set) yo_snd = link_usb() ? 2 : 0;
         char rt[16];
         if (yo_rates[yo_rate]) snprintf(rt, sizeof rt, "%d KB/S", yo_rates[yo_rate]); else snprintf(rt, sizeof rt, "MAX");
         snprintf(l, sizeof l, "R LIMIT %s   V %s   L LIGHT %+d   S SOUND %d KBIT/S   N P PAGES",
@@ -1880,9 +2840,11 @@ static void browser_row(int y, br_row *r)
         const ent_t *e = &ents[i];
         bool folder = e->kind != 'm' && e->kind != 'n' && e->kind != 'y', on = i == cur;
         bool plays = !folder && player && (open_ || starting) && play_gen == list_gen && i == play_i;
+        if (!folder && level == LV_PLIST && !pl_isq && player && (open_ || starting) && !strcmp(seq_path, pl_path_)
+            && pl_page * PL_PAGE + i - pl_first == seq_at && !strcmp(play_name, e->name)) plays = true;
         char nm[80], d[12] = "", z[16] = "";
         if (folder) snprintf(nm, sizeof nm, "[%s]", e->kind == 'u' ? ".." : e->name);
-        else snprintf(nm, sizeof nm, "%s", e->name);
+        else snprintf(nm, sizeof nm, "%s%s", e->fav ? "* " : "", e->name);
         if (strlen(nm) > 58) { nm[57] = '~'; nm[58] = 0; }
         // KB a second (its size over its length): over the WiFi more than the test gave (or 64) is too much
         char q[8] = "";
@@ -1896,6 +2858,8 @@ static void browser_row(int y, br_row *r)
         if (!folder && e->ms) hms(d, sizeof d, e->ms);
         if (!folder && e->size) snprintf(z, sizeof z, "%lu KB", (unsigned long)((e->size + 1023u) / 1024u));
         if (e->kind == 'y') snprintf(z, sizeof z, "%s", making && !strcmp(e->ref, make_id) ? "THE PC.." : "YOUTUBE");
+        if (e->src) snprintf(z, sizeof z, "%s", e->src == 'm' ? "CARD" : e->src == 'p' ? "PC" : e->src == 'u' ? "SERVER" : making && !strcmp(e->ref, make_id) ? "THE PC.." : "YOUTUBE");
+        if (e->kept) { snprintf(q, sizeof q, "KEPT"); qc = P_YELLOW; }
         if (plays) br_put(r, 0, ">", P_GREEN, 1);
         br_put(r, 2, nm, folder ? P_YELLOW : plays ? P_GREEN : P_WHITE, 58);
         br_put(r, 67 - (int)strlen(q), q, qc, 6);
@@ -1910,11 +2874,12 @@ static void browser_row(int y, br_row *r)
         // the search box
         r->bg = P_BLUE;
         char l[BR_COLS + 1];
-        snprintf(l, sizeof l, "YOUTUBE: %s_", edit);
+        static const char *const what[] = { "YOUTUBE", "THE NEW PLAYLIST'S NAME", "THE PLAYLIST'S NEW NAME", "SAVE THE QUEUE AS PLAYLIST" };
+        snprintf(l, sizeof l, "%s: %s_", what[ed_for], ed_for ? ed_name : edit);
         br_put(r, 1, l, P_WHITE, 83);
     }
     else if (y == 25 && editing)
-        br_put(r, 1, "WORDS OR A LINK   ENTER: SEARCH (NOTHING: THE LINK ON THE PC'S CLIPBOARD)   ESC", P_GREY_L, 83);
+        br_put(r, 1, ed_for ? "A NAME (ON THE CARD: /PICOTUBE/LISTS/NAME.M3U)   ENTER: OK   ESC: NO" : "WORDS OR A LINK   ENTER: SEARCH (NOTHING: THE LINK ON THE PC'S CLIPBOARD)   ESC", P_GREY_L, 83);
     else if (y == 24)
     {
         // the status line: news, why it failed, else what plays
@@ -1962,6 +2927,17 @@ static void browser_row(int y, br_row *r)
 bool movie_frame(uint8_t *slot, int slot_no, uint32_t now, bool force, int mode)
 {
     static uint32_t last;
+    if (cov_on())
+    {
+        // (the covers: SCREEN 8; until the MSX is there, nothing)
+        if (mode != VM_PC8) return false;
+        bool ch = cov_changed();
+        if (!ch && !force && now - last < 150u) return false;
+        last = now;
+        new_pic = false;
+        cov_frame(slot, slot_no, pt_claims(), mode);
+        return true;
+    }
     if (mode == VM_BROWSE)
     {
         // (now and then too: the time, and a row sent again)

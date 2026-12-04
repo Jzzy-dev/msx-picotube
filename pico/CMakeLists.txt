@@ -37,6 +37,9 @@ add_executable(picotube
     pclink.c
     vstream.c
     movie.c
+    history.c
+    plist.c
+    covers.c
     title_ptv.c
     fetch.c
     yt.c
@@ -60,7 +63,7 @@ add_executable(picotube
 pico_generate_pio_header(picotube ${CMAKE_CURRENT_LIST_DIR}/msx_bus.pio)
 
 pico_set_program_name(picotube "picotube")
-pico_set_program_version(picotube "1.12")
+pico_set_program_version(picotube "1.13")
 pico_enable_stdio_uart(picotube 0)
 pico_enable_stdio_usb(picotube 0)
 
@@ -97,6 +100,11 @@ target_compile_options(picotube PRIVATE -Wall -O2)
 # PICOTUBE_DUAL: PicoTube for the one .uf2 with PicoAmp (tools/dual_uf2.py): linked at 8 MB
 # into the flash (PicoAmp's firmware starts it there), its settings at 9 MB, and A in the
 # player and the browser goes back to PicoAmp
+# (a test build: the history is not written)
+if (PT_NO_HIST_WRITE)
+    target_compile_definitions(picotube PRIVATE PT_NO_HIST_WRITE=1)
+endif()
+
 option(PICOTUBE_DUAL "PicoTube next to PicoAmp in one firmware" OFF)
 if (PICOTUBE_DUAL)
     file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/dual_ld/pico_flash_region.ld

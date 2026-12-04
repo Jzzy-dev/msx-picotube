@@ -17,8 +17,32 @@ MSX2 only copies finished pictures into the VDP and shows them.
 | <img width="1716" height="1016" alt="4 playing" src="https://github.com/user-attachments/assets/a13bd063-0a1b-41ba-a38c-7ff0e4e7aa80" /> | <img width="1676" height="1011" alt="5 playing" src="https://github.com/user-attachments/assets/0e06c346-bf05-405c-850e-135b57e9c4d6" /> |
 
 
-**Version 1.12: a player like PicoAmp,** movies from the microSD card and the
+**Version 1.13: a player like PicoAmp,** movies from the microSD card and the
 network, and the PC's screen.
+
+New in 1.13:
+- **YouTube as a preview.** Over the USB cable a YouTube video now plays at MAX and with
+  128 kbit/s sound by default. PicoAmp for Windows makes it in `Videos\PicoTube\History`
+  and keeps only the last 5 there. **G** keeps the one that plays (or one of History's) for
+  good in the movie folder. If it still plays, the move waits until it stops, ends or
+  another one starts.
+- **The history:** the last 50 played (card, PC, server, YouTube), kept on the card
+  (`/PICOTUBE/HISTORY.TXT`), with a KEPT mark. **D** takes one out; clearing it all asks first.
+- **Favourites:** `*` or `8` on a movie (in the browser or while it plays) turns it on or
+  off; the Favourites list is at the top of the browser (`/PICOTUBE/FAVS.TXT`).
+- **The covers:** **C** in YouTube's results shows them as covers in SCREEN 8 (9 a page),
+  each with its title in PicoTube's own narrow letters (3 x 6) and its length at the bottom
+  right. SPACE, + - and M still work for the movie that plays.
+- **The queue and playlists.** **U** on a movie puts it in the queue (up next): at a movie's
+  end, or with N, the queue's first plays and leaves the queue. **I** puts it in a playlist
+  (I again: the next playlist, or a new one; ENTER: yes). Playlists are M3U files on the card
+  (`/PICOTUBE/LISTS`). ENTER in one plays from there on, one after another (H shuffles, R
+  repeats); `,` `.` move a movie up or down and D takes it out. A playlist can be renamed or
+  deleted, and the queue saved as a playlist. Any `.M3U` / `.M3U8` on the card opens as a
+  playlist. The PC's (`Videos\PicoTube\Playlists`) show at the end of the playlists, and
+  ENTER copies one onto the card (the movie folder's .PTV movies, YouTube links, servers).
+- The help has a third page about the queue and playlists. Card writes no longer freeze
+  (FatFs's long names on the stack, no clock).
 
 New in 1.12: **PicoAmp and PicoTube in one firmware.** `bin/picoamp-picotube_wifi.uf2`
 (with the ESP-01) and `bin/picoamp-picotube.uf2` hold both: the MSX boots into PicoAmp;

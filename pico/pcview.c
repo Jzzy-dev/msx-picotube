@@ -20,6 +20,7 @@
 #include "render.h"
 #include "proto.h"
 #include "digits.h"
+#include "font3x6.h"
 extern char font8x8_basic[128][8];     // (render.c)
 
 #define AREA_Y      20
@@ -79,6 +80,8 @@ static br_row br_written[PT_SLOTS][2][BR_ROWS], br_page[2][BR_ROWS];
 static char page_text[PAGES][LINES][LINE_CHARS + 1];
 static bool page_text_ok[PAGES];
 static meta_t meta[PT_SLOTS];
+static pv_rows_t *rows_mem;             // pcview_rows8's (in the scratch), while it is on
+static bool scratch_on;
 static uint32_t claims_now;
 static uint32_t copied_sum, full_sum;
 static unsigned copied_pct = 100;
@@ -104,6 +107,24 @@ void pcview_take(const uint8_t *slot_data, int slot, int page)
     if (slot < 0 || slot >= (int)PT_SLOTS || page < 0 || page >= PAGES) return;
     meta_t *m = &meta[slot];
     snap_t *s = &snap[page];
+    if (rows_mem && rows_mem->slot_on[slot])
+    {
+        if (page < 2) { memcpy(rows_mem->page_h[page], rows_mem->slot_h[slot][page], sizeof rows_mem->page_h[page]); rows_mem->page_ok[page] = true; }
+        page_br[0].ok = page_br[1].ok = false;
+        page_ui[page].ok = false;
+        page_text_ok[page] = false;
+        return;
+    }
+    if (rows_mem && page < 2) rows_mem->page_ok[page] = false;      // (it shows something else now)
+    if (scratch_on)
+    {
+        // (the scratch is the pictures' memory: nothing of them is kept meanwhile)
+        page_br[0].ok = page_br[1].ok = false;
+        page_ui[page].ok = false;
+        page_text_ok[page] = false;
+        snap[page].valid = false;
+        return;
+    }
     if (bmeta[slot].browser)
     {
         if (page < 2)
@@ -253,6 +274,7 @@ static bool line_runs(runs_t *w, const uint8_t *pix, const char *now, const char
 int pcview_frame(uint8_t *slot, int slot_no, const vs_dec *d, bool picture, const char *lines[LINES],
                  uint32_t claims, int screen, int bw, int bh, int mode)
 {
+    if (rows_mem) rows_mem->slot_on[slot_no] = false;
     claims_now = claims;
     bool s8 = screen == 8;
     int rb = s8 ? 256 : 128;            // bytes a VRAM line
@@ -440,6 +462,13 @@ static void text_row(uint8_t *o, int x, int r, const char *s, uint8_t fg, int ce
     {
         uint8_t bits = glyph((unsigned char)*s, r);
         if (cell == 8) bits >>= 1;
+        if (cell == 4)
+        {
+            // narrow: PicoTube's own 3 x 6 letters (font3x6.h), in rows 1-6
+            unsigned char ch = (unsigned char)*s;
+            if (ch < 32 || ch > 126) ch = '?';
+            bits = r >= 1 && r <= 6 ? font3x6[ch - 32][r - 1] : 0;
+        }
         for (int c = 0; c < cell && x + c < 256; c++)
             if (bits & (0x80 >> c)) o[x + c] = fg;
     }
@@ -588,6 +617,7 @@ int pcview_player(uint8_t *slot, int slot_no, const vs_dec *d, bool picture, con
                   uint32_t claims, int bw, int bh, int mode)
 {
     claims_now = claims;
+    if (rows_mem) rows_mem->slot_on[slot_no] = false;
     const int rb = 256;
     int w = picture ? d->w : 0, h = picture ? d->h : 0;
     uint8_t bgc = u->dark ? 0x00 : u->bg;
@@ -753,6 +783,7 @@ static const br_row *blank_row(void)
 int pcview_browser(uint8_t *slot, int slot_no, br_row_fn row_of, uint32_t claims, int mode)
 {
     claims_now = claims;
+    if (rows_mem) rows_mem->slot_on[slot_no] = false;
     meta[slot_no].player = false;
     meta[slot_no].pic = false;
     meta[slot_no].fill = false;
@@ -861,3 +892,85 @@ bool pcview_slot_pic(int slot_no, int *x, int *y, int *wb, int *h, int *screen)
 }
 
 const char *pcview_dbg_text(int slot_no, int line) { return meta[slot_no].text[line]; }     // (the simulator)
+
+// ---------------------------------------------------------------- another screen's memory
+uint8_t *pcview_scratch(size_t *n)
+{
+    for (int p = 0; p < PAGES; p++) { snap[p].valid = false; page_ui[p].ok = false; page_text_ok[p] = false; }
+    scratch_on = true;
+    if (n) *n = sizeof snap;
+    return (uint8_t *)snap;
+}
+
+void pcview_scratch_end(void)
+{
+    scratch_on = false;
+    rows_mem = NULL;
+    for (int p = 0; p < PAGES; p++) { snap[p].valid = false; page_ui[p].ok = false; page_text_ok[p] = false; }
+}
+
+static uint32_t px_hash(const uint8_t *o)
+{
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < 256; i++) h = (h ^ o[i]) * 16777619u;
+    return h;
+}
+
+int pcview_rows8(uint8_t *slot, int slot_no, pv_row_fn row, uint8_t bg, pv_rows_t *rs, uint32_t claims, int mode)
+{
+    claims_now = claims;
+    rows_mem = rs;
+    meta[slot_no].player = false;
+    meta[slot_no].pic = false;
+    meta[slot_no].fill = false;
+    bmeta[slot_no].browser = false;
+    rs->slot_on[slot_no] = true;
+    runs_t rw = { slot, RUNS_AT, 0 };
+    int most = 0;
+    uint8_t px[256];
+    for (int pg = 0; pg < 2; pg++)
+    {
+        uint8_t *tab = render_tab(slot, pg);
+        int n = 0;
+        uint32_t *aft = rs->slot_h[slot_no][pg];
+        uint32_t base = (uint32_t)pg * 65536u;
+        if (!rs->page_ok[pg])
+        {
+            // unknown: all of it the background (one fill), then the rows that are more
+            memset(px, bg, sizeof px);
+            uint32_t hb = px_hash(px);
+            render_fill(tab, n++, bg, 0, 0, 256, 212);
+            for (int y = 0; y < PV_ROWS; y++) aft[y] = hb ? hb : 1;
+        }
+        else memcpy(aft, rs->page_h[pg], sizeof rs->page_h[pg]);
+        unsigned start = (rw.at + 3u) & ~3u, keep_at = rw.at, keep_count = rw.count;
+        rw.at = start;
+        int again = rs->next[pg];
+        for (int y = 0; y < PV_ROWS; y++)
+        {
+            row(y, px);
+            uint32_t h = px_hash(px);
+            if (!h) h = 1;
+            if (h == aft[y] && y != again) continue;
+            unsigned r0 = rw.count, a0 = rw.at;
+            if (!run_put(&rw, base + (uint32_t)y * 256u, px, 256)) { rw.at = a0; rw.count = r0; break; }
+            aft[y] = h;
+            if (y == again) rs->next[pg] = (uint8_t)((again + 1) % PV_ROWS);
+        }
+        if (rw.at > start)
+        {
+            rw.slot[rw.at++] = 0xFE;
+            uint8_t *rr = tab + 2 + n * 8;
+            rr[0] = (uint8_t)(R_RUNS | (start & 0xFCu));
+            rr[1] = (uint8_t)(start >> 8);
+            rr[2] = rr[3] = rr[4] = rr[5] = rr[6] = rr[7] = 0;
+            n++;
+        }
+        else { rw.at = keep_at; rw.count = keep_count; }
+        render_table(tab, n, false, mode);
+        if (n > most) most = n;
+    }
+    return most;
+}
+
+void pcview_text(uint8_t *o, int x, int r, const char *s, uint8_t fg, int cell) { text_row(o, x, r, s, fg, cell); }

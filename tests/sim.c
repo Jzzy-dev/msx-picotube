@@ -216,6 +216,56 @@ static void pc_serve(fesp_conn_t *c, const char *req, size_t len)
         fesp_close(c);
         return;
     }
+    if (strstr(req, "GET /movies/keep?path="))
+    {
+        char r[200] = "";
+        sscanf(strstr(req, "path=") + 5, "%199[^ ]", r);
+        printf("[%6u ms] the PC: keeps %s\n", now_ms(), r);
+        fesp_outs(c, "HTTP/1.0 200 OK\r\n\r\nok Kept film.PTV\n");
+        fesp_close(c);
+        return;
+    }
+    if (strstr(req, "GET /movies/playlists"))
+    {
+        // the PC's playlists (Videos\\PicoTube\\Playlists)
+        fesp_outs(c, "HTTP/1.0 200 OK\r\n\r\nl Party\nl Road trip\n");
+        printf("[%6u ms] the PC: its playlists\n", now_ms());
+        fesp_close(c);
+        return;
+    }
+    if (strstr(req, "GET /movies/playlist?"))
+    {
+        // one of them: its lines (the PC's movie, YouTube's), 2 skipped
+        fesp_outs(c, "HTTP/1.0 200 OK\r\n\r\n"
+                     "t\ty\t43000\tv3cats\tA film about cats, number 3\n"
+                     "t\tp\t30000\tKept.PTV\tThe PC's film\n"
+                     "t\ty\t44000\tv4cats\tA film about cats, number 4\n"
+                     "s 2\n");
+        printf("[%6u ms] the PC: a playlist (%.40s)\n", now_ms(), strstr(req, "name="));
+        fesp_close(c);
+        return;
+    }
+    if (strstr(req, "GET /movies/yt/thumbs"))
+    {
+        // the covers: w x h each, a colour of its own with stripes (as SCREEN 8 bytes)
+        int w = 80, h = 45, n = 1;
+        const char *q = strstr(req, "w="); if (q) w = atoi(q + 2);
+        q = strstr(req, "&h="); if (q) h = atoi(q + 3);
+        q = strstr(req, "ids=");
+        if (q) for (const char *p = q; *p && *p != ' '; p++) if (*p == '%' && p[1] == '2' && (p[2] == 'C' || p[2] == 'c')) n++;
+        char hd[160];
+        snprintf(hd, sizeof hd, "HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n", n * w * h);
+        fesp_outs(c, hd);
+        static uint8_t px[80 * 45];
+        for (int i = 0; i < n; i++)
+        {
+            for (int k = 0; k < w * h && k < (int)sizeof px; k++) px[k] = (uint8_t)(((i * 37 + 0x24) & 0xE0) | ((i * 3 + 2) << 2 & 0x1C) | ((k / w / 6) & 1 ? 3 : 0));
+            fesp_out(c, px, (size_t)(w * h));
+        }
+        printf("[%6u ms] the PC: %d covers %dx%d\n", now_ms(), n, w, h);
+        fesp_close(c);
+        return;
+    }
     if (strstr(req, "GET /movies/yt/"))
     {
         uint32_t t = now_ms();
@@ -243,8 +293,18 @@ static void pc_serve(fesp_conn_t *c, const char *req, size_t len)
         {
             snprintf(yt_id, sizeof yt_id, "%s", id);
             yt_t0 = t;
-            fesp_outs(c, "HTTP/1.0 200 OK\r\n\r\nok\n");
+            fesp_outs(c, strstr(req, "&p=1") && !(getenv("SIM_OLD_PC") && *getenv("SIM_OLD_PC")) ? "HTTP/1.0 200 OK\r\n\r\nok p\n" : "HTTP/1.0 200 OK\r\n\r\nok\n");
             printf("[%6u ms] the PC: makes YouTube's %s (%.40s)\n", t, id, strchr(strstr(req, "id="), '&') ? strchr(strstr(req, "id="), '&') : "");
+        }
+        else if (strstr(req, "GET /movies/yt/keep"))
+        {
+            // G: the preview kept (made: "ok NAME"; else "later")
+            int made = yt_id[0] && !strcmp(id, yt_id) && yt_made(t) >= yt_size();
+            if (!yt_id[0] || strcmp(id, yt_id)) snprintf(line, sizeof line, "HTTP/1.0 200 OK\r\n\r\ne NOT THE ONE THE PC MADE LAST\n");
+            else if (made) snprintf(line, sizeof line, "HTTP/1.0 200 OK\r\n\r\nok The film %s.PTV\n", id);
+            else snprintf(line, sizeof line, "HTTP/1.0 200 OK\r\n\r\nlater\n");
+            fesp_outs(c, line);
+            printf("[%6u ms] the PC: keep %s: %s", t, id, strstr(line, "\r\n\r\n") + 4);
         }
         else if (strstr(req, "GET /movies/yt/status"))
         {
@@ -833,6 +893,17 @@ static const step_t script_end[] = {
     { "\x01", 500, NULL },
     { NULL, 0, NULL },
 };
+// SIM_SCRIPT=end2: a card movie's end, no queue, no playlist: the list's next (B), then
+// with repeat the first again (A)
+static const step_t script_end2[] = {
+    { "o", 3000, NULL },                        // the card: ... .., A, B
+    { "\r", 3000, NULL },                       // A (2 s), then B by itself
+    { "r", 8000, "e2_b" },                      // B at its end (2/2); repeat on
+    { " ", 500, NULL },                         // SPACE: B again; at its end with repeat: A
+    { "\x01", 3500, "e2_a" },
+    { "\x01", 500, NULL },
+};
+
 // SIM_SCRIPT=mouse: the player and the browser by the mouse
 static const step_t script_mouse[] = {
     { "\xF0\x96\x14\x01", 3000, "m_start" },      // the title: the browser
@@ -983,6 +1054,148 @@ static const step_t script_titleskip[] = {
     { "\x01", 1500, "s_after" },
     { NULL, 0, NULL },
 };
+// SIM_SCRIPT=preview (SIM_NASFILM, SIM_MOVIES with History/): a YouTube preview over the
+// USB cable (MAX, 128 kbit/s), G while it plays, then the PC's History: one of it plays, G
+static const step_t script_preview[] = {
+    { "?", 2500, NULL },
+    { "t", 1500, NULL },
+    { "a", 500, NULL },
+    { "10.0.0.5\r", 300, NULL },
+    { "f", 1500, NULL },
+    { "o", 3000, "p_card" },                     // the card: Network, History, .. , A.PTV
+    { "\x1e\x1e\x1e\x1e\x1f\x1f\x1f\r", 4000, "p_cardplay" },   // A.PTV plays (into the history)
+    { "o", 2000, NULL },
+    { "\x1e\x1e\x1e\x1e\x1e\r", 12000, "p_sources" },        // the network
+    { "\r", 3000, NULL },                       // YouTube: the search box
+    { "cats\r", 4000, "p_results" },
+    { "\r", 9000, "p_playing" },                // the first: a preview, it plays
+    { "g", 1500, "p_parked" },                   // G: kept when it stops (nothing asked yet)
+    { "\x01", 3000, NULL },
+    { "s", 2500, "p_stopped" },                  // S: now the PC keeps it
+    { "o", 2000, NULL },
+    { "\x08\x08", 3000, NULL },                // BS BS: the card
+    { "\x1e\x1e\x1e\x1e\x1e\x1e\x1f\r", 3000, "p_history" },   // its History
+    { "\x1f" "d", 2000, "p_removed" },        // D on the second: out of the history
+    { "\x1f\x1f\x1f\x1f\r", 1500, "p_clear_ask" },   // the last line: clear all?
+    { "y", 2000, "p_cleared" },
+    { "\x01", 1500, "p_after" },
+    { NULL, 0, NULL },
+};
+
+// (the preview walk up to D: the history's file then)
+static const step_t script_histd[] = {
+    { "?", 2500, NULL },
+    { "t", 1500, NULL },
+    { "a", 500, NULL },
+    { "10.0.0.5\r", 300, NULL },
+    { "f", 1500, NULL },
+    { "o", 3000, "p_card" },                     // the card: Network, History, .. , A.PTV
+    { "\x1e\x1e\x1e\x1e\x1f\x1f\x1f\r", 4000, "p_cardplay" },   // A.PTV plays (into the history)
+    { "o", 2000, NULL },
+    { "\x1e\x1e\x1e\x1e\x1e\r", 12000, "p_sources" },        // the network
+    { "\r", 3000, NULL },                       // YouTube: the search box
+    { "cats\r", 4000, "p_results" },
+    { "\r", 9000, "p_playing" },                // the first: a preview, it plays
+    { "g", 1500, "p_parked" },                   // G: kept when it stops (nothing asked yet)
+    { "\x01", 3000, NULL },
+    { "s", 2500, "p_stopped" },                  // S: now the PC keeps it
+    { "o", 2000, NULL },
+    { "\x08\x08", 3000, NULL },                // BS BS: the card
+    { "\x1e\x1e\x1e\x1e\x1e\x1e\x1f\r", 3000, "p_history" },   // its History
+    { "\x1f" "d", 2000, "p_removed" },        // D on the second: out of the history
+    { "\x01", 2500, "d_after" },
+    { NULL, 0, NULL },
+};
+
+// SIM_SCRIPT=favs: * on a card movie in the browser, the favourites list, 8 in the player
+// (off again), the list empty, then * on a YouTube result
+static const step_t script_favs[] = {
+    { "?", 2500, NULL },
+    { "t", 1500, NULL },
+    { "a", 500, NULL },
+    { "10.0.0.5\r", 300, NULL },
+    { "f", 1500, NULL },
+    { "o", 3000, "f_card" },                     // the card: Network, Favourites, History, .., A.PTV
+    { "\x1e\x1e\x1e\x1e\x1f\x1f\x1f\x1f", 1500, NULL },   // on A.PTV
+    { "*", 1500, "f_star" },                     // a favourite: its star
+    { "\x1e\x1e\x1e\x1e\x1e\x1f\r", 2500, "f_favs" },     // the favourites: A
+    { "\r", 4000, "f_plays" },                   // it plays (the player)
+    { "8", 1500, "f_off" },                       // 8: not a favourite any more
+    { "o", 2500, "f_empty" },                     // the browser: the favourites, empty
+    { "\x01", 1500, "f_after" },
+    { NULL, 0, NULL },
+};
+
+// SIM_SCRIPT=help: the browser's help page
+static const step_t script_help[] = {
+    { "o", 3000, NULL },
+    { "?", 2000, "h_help" },
+    { "\x01", 1000, "h_after" },
+    { NULL, 0, NULL },
+};
+
+// SIM_SCRIPT=covers: a YouTube search, C: its covers, the next, the next page, back, C,
+// Enter: it plays
+static const step_t script_covers[] = {
+    { "?", 2500, NULL },
+    { "t", 1500, NULL },
+    { "a", 500, NULL },
+    { "10.0.0.5\r", 300, NULL },
+    { "f", 1500, NULL },
+    { "o", 3000, NULL },
+    { "\x1e\x1e\x1e\x1e\x1e\r", 12000, NULL },   // the network
+    { "\r", 3000, NULL },                       // YouTube: the search box
+    { "cats\r", 4000, "c_results" },
+    { "c", 6000, "c_covers" },                   // C: the covers (SCREEN 8)
+    { "\x1c\x1f", 2000, "c_moved" },            // right, down: the 5th
+    { "n", 4000, "c_page2" },                    // the next page: 10-15
+    { "\x1b", 3000, "c_back" },                 // ESC: the list, on that one
+    { "c", 5000, "c_again" },
+    { "*", 2000, "c_fav" },                      // a favourite: its star
+    { "-", 1500, "c_vol" },                      // - : the player's volume (a word at the bottom)
+    { "\x01", 1000, "c_vol2" },
+    { "u", 1500, "c_u" },                        // U: up next (a word at the bottom)
+    { "i", 1500, "c_i" },                        // I: into which playlist?
+    { "\x1b", 1500, "c_i_no" },                  // ESC: not
+    { "\r", 9000, "c_plays" },                  // Enter: it plays
+    { "\x01", 2000, "c_after" },
+    { NULL, 0, NULL },
+};
+
+// SIM_SCRIPT=plist: U (the queue), I (into a new playlist), the playlists, the PC's
+// copied onto the card, its order changed, a line out; it plays, N: the queue's first,
+// N: the playlist's next; a card's .M3U
+static const step_t script_plist[] = {
+    { "?", 2500, NULL },
+    { "t", 1500, NULL },
+    { "a", 500, NULL },
+    { "10.0.0.5\r", 300, NULL },
+    { "f", 1500, NULL },
+    { "o", 3000, "p_card" },                     // the card: Network ... Playlists, .., A.PTV, MIX.M3U
+    { "u", 1500, "p_queued" },                   // U on A.PTV: up next
+    { "i", 1500, "p_pick" },                     // I: into a new one (PLAYLIST 1)?
+    { "\r", 1500, "p_picked" },
+    { "\x1e\x1e\r", 3000, "p_lists" },             // the playlists (and the PC's)
+    { "\x1f\x1f\x1f\r", 4000, "p_import" },       // the PC's Party: onto the card, opened
+    { ".", 1500, "p_moved" },                    // the first one down
+    { "\x1f" "d", 1500, "p_out" },               // the third out
+    { "\x1e\x1e\r", 9000, "p_plays" },             // the first plays (YouTube's: made)
+    { "n", 4000, "p_next_q" },                   // N: the queue's A.PTV
+    { "o", 2000, "p_br" },                       // the browser: the queue empty now?
+    { "\x08\r", 2000, "p_queue" },               // back, the queue
+    { "\x1b", 1000, NULL },
+    { "n", 9000, "p_next_l" },                   // N: the playlist's next (YouTube's v3)
+    { "o", 2000, NULL },
+    { "\x08\x08", 3000, "p_card2" },          // back to the card
+    { "\x1f\r", 2500, "p_m3u" },  // MIX.M3U: a card's playlist
+    { "\x01", 1500, "p_m3u2" },
+    { "?", 1500, NULL },
+    { "\x1c\x1c", 1500, "p_help3" },
+    { "\x01", 1000, "p_help3b" },
+    { "\x1b", 1000, NULL },
+    { NULL, 0, NULL },
+};
+
 // SIM_SCRIPT=amp (built with -DPICOTUBE_DUAL): the player's A: back to PicoAmp
 static const step_t script_amp[] = {
     { "o", 2500, NULL },                        // the browser: A there too
@@ -1328,6 +1541,8 @@ int main(int argc, char **argv)
     if (argc < 3) { fprintf(stderr, "sim ROM outdir [frames.rgb (128 x 72)]\n"); return 1; }
     outdir = argv[2];
     if (getenv("SIM_SCRIPT") && !strcmp(getenv("SIM_SCRIPT"), "end")) script = script_end;
+    if (getenv("SIM_SCRIPT") && !strcmp(getenv("SIM_SCRIPT"), "end2")) script = script_end2;
+    if (getenv("SIM_SCRIPT") && !strcmp(getenv("SIM_SCRIPT"), "plist")) script = script_plist;
     if (getenv("SIM_SCRIPT") && !strcmp(getenv("SIM_SCRIPT"), "mouse")) script = script_mouse;
     if (getenv("SIM_SCRIPT") && !strcmp(getenv("SIM_SCRIPT"), "yt")) script = script_yt;
     if (getenv("SIM_SCRIPT") && !strcmp(getenv("SIM_SCRIPT"), "card")) script = script_card;
@@ -1339,6 +1554,11 @@ int main(int argc, char **argv)
     if (getenv("SIM_SCRIPT") && !strcmp(getenv("SIM_SCRIPT"), "title")) script = script_title;
     if (getenv("SIM_SCRIPT") && !strcmp(getenv("SIM_SCRIPT"), "titleskip")) script = script_titleskip;
     if (getenv("SIM_SCRIPT") && !strcmp(getenv("SIM_SCRIPT"), "amp")) script = script_amp;
+    if (getenv("SIM_SCRIPT") && !strcmp(getenv("SIM_SCRIPT"), "preview")) script = script_preview;
+    if (getenv("SIM_SCRIPT") && !strcmp(getenv("SIM_SCRIPT"), "histd")) script = script_histd;
+    if (getenv("SIM_SCRIPT") && !strcmp(getenv("SIM_SCRIPT"), "favs")) script = script_favs;
+    if (getenv("SIM_SCRIPT") && !strcmp(getenv("SIM_SCRIPT"), "help")) script = script_help;
+    if (getenv("SIM_SCRIPT") && !strcmp(getenv("SIM_SCRIPT"), "covers")) script = script_covers;
     if (!getenv("SIM_TITLE")) movie_no_title();     // (SIM_TITLE=1: the start's title film too)
     if (getenv("SIM_SCRIPT") && !strcmp(getenv("SIM_SCRIPT"), "wifilong")) script = script_wifilong;
     if (argc >= 4) rgb_file = fopen(argv[3], "rb");

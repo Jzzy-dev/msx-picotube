@@ -84,6 +84,12 @@ static bool init(void)
 void media_movie_url(const char *ref, char *out, size_t n)
 {
     if (ref[0] == '\x02') { snprintf(out, n, "http://%s/movies/yt/file?id=%s", pclink_pc(), ref + 1); return; }   // (YouTube's, as it is made)
+    if (ref[0] == '\x03')                       // (PicoAmp's movie folder, by PicoTube's own address of the PC)
+    {
+        snprintf(out, n, "http://%s/movies/file?path=", pclink_pc());
+        pct(out, n, ref + 1);
+        return;
+    }
     if (ref[0] != '\x01') { snprintf(out, n, "%s", ref); return; }
     snprintf(out, n, "%s/movies/file?path=", M.srv_ctl[0]);
     pct(out, n, ref + 1);

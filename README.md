@@ -21,8 +21,27 @@ MSX2 only copies finished pictures into the VDP and shows them.
 | <img width="1716" height="1016" alt="4 playing" src="https://github.com/user-attachments/assets/a13bd063-0a1b-41ba-a38c-7ff0e4e7aa80" /> | <img width="1676" height="1011" alt="5 playing" src="https://github.com/user-attachments/assets/0e06c346-bf05-405c-850e-135b57e9c4d6" /> |
 
 
-**Version 1.13: a player like PicoAmp,** movies from the microSD card and the
+**Version 1.14: a player like PicoAmp,** movies from the microSD card and the
 network, and the PC's screen.
+
+New in 1.14:
+- **Bigger pictures.** **V** now has SCREEN 8 at 128 x 106, 140 x 116, 156 x 128 and 172 x 140,
+  and SCREEN 5 at 128 x 106, 192 x 144, 212 x 158, 232 x 174 and 252 x 192 (each step 10% wider
+  and taller), best over the USB cable. A big picture sits in the middle of the space between the
+  progress bar and the spectrum. For the room, the cartridge now has two frame slots instead of
+  three, for every movie (as smooth in the tests); one firmware for all sizes.
+- **AAC sound.** PicoAmp for Windows can keep YouTube's AAC sound as it is (S: AAC, the default
+  over the USB cable) instead of making MP3; the cartridge decodes it (the Helix AAC decoder,
+  `pico/lib/helixaac`). **Better sync:** the picture now leads by the time the MSX takes to copy
+  it, so sound and picture meet.
+- **PicoAmp's big folders:** a folder of PicoAmp on the PC comes 32 at a time (More, Previous
+  ones), and **O** sorts it: by name, date added, size, length or the screen (PicoAmp sorts the
+  whole folder). The last column shows the date or the screen then.
+- **E: made anew.** On a YouTube video, E asks, then the PC makes it again with the choices
+  shown (R V L S); its old copy in the PC's History is replaced.
+- PicoAmp for Windows 1.14: YouTube sign-in (Firefox cookies or a cookies file), Deno or Node for
+  yt-dlp, its movie window sorts by a click on a column's heading. `bin/picoamp-picotube*.uf2`
+  hold PicoAmp v1.14, with AAC for music and internet radio.
 
 New in 1.13:
 - **YouTube as a preview.** Over the USB cable a YouTube video now plays at MAX and with
@@ -485,7 +504,8 @@ Needs Pico SDK 2.3.1, pico-extras (`PICO_EXTRAS_PATH`, for the I2S sound),
 Arm GCC 14.2.1 (xPack), sjasmplus and Python 3. In `pico/lib/` (not in this
 repository): carlk3's no-OS-FatFS-SD-SDIO-SPI-RPi-Pico (tested at d5e4534) and
 ikjordan's picomp3lib (7267309), as in PicoSing, unchanged: PicoTube's FatFs settings
-are its own `pico/fatfs/ffconf.h`.
+are its own `pico/fatfs/ffconf.h`. The Helix AAC decoder is in this repository
+(`pico/lib/helixaac`, RealNetworks RPSL; see its README).
 
 ```sh
 git clone https://github.com/carlk3/no-OS-FatFS-SD-SDIO-SPI-RPi-Pico pico/lib/no-OS-FatFS-SD-SDIO-SPI-RPi-Pico

@@ -24,6 +24,14 @@ bool media_open(int i, media_add_fn add);   // a source's top folder
 bool media_enter(const char *ref, media_add_fn add);
 bool media_up(media_add_fn add);            // false at a source's top
 bool media_at_top(void);
+// PicoAmp's folders (PicoTube 1.14 on, PicoAmp 1.14 on): a page of them, in an order
+// ('n' name, 'd' date added, 's' size, 'l' length, 'v' the screen); set before open /
+// enter / up / again. media_more: the PC has more after this page
+bool media_in_pc(void);                     // the source now is PicoAmp
+void media_page(uint16_t from, uint8_t n, char sort);
+bool media_more(void);
+bool media_again(media_add_fn add);         // the folder now, again (another page, order)
+extern void (*media_dated)(uint32_t yyyymmdd);  // the movie just added: the day it came
 void media_cancel(void);
 void media_poll(void);
 int  media_state(void);                     // MEDIA_*

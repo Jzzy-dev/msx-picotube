@@ -11,7 +11,7 @@ typedef enum { FR_OK = 0, FR_DISK_ERR, FR_NO_FILE = 4, FR_NO_PATH = 5, FR_DENIED
 typedef struct { int dummy; } FATFS;
 typedef struct { FILE *fp; } FIL;
 typedef struct { void *d; char path[512]; } DIR;
-typedef struct { char fname[256]; BYTE fattrib; FSIZE_t fsize; } FILINFO;
+typedef struct { char fname[256]; BYTE fattrib; FSIZE_t fsize; uint16_t fdate, ftime; } FILINFO;
 #define FA_READ 0x01
 #define FA_WRITE 0x02
 #define FA_OPEN_ALWAYS 0x10

@@ -40,6 +40,8 @@ bool pva_dec_init(void);
 const char *pva_dec_path(void);
 int  pva_dec_open(const char *fatfs_path, pva_track_info_t *info);
 int  pva_dec_open_stream(pva_track_info_t *info);
+// (PicoTube: the stream's sound AAC, ADTS frames, instead of MP3; a movie of PicoAmp's with AAC sound)
+int  pva_dec_open_stream_aac(pva_track_info_t *info);
 bool pva_dec_is_stream(void);
 void pva_dec_frame_info(pva_track_info_t *info);
 void pva_dec_close(void);

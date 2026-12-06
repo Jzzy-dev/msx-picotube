@@ -21,6 +21,18 @@ set(PICOMP3LIB_PATH ${CMAKE_CURRENT_LIST_DIR}/lib/picomp3lib CACHE PATH "ikjorda
 add_subdirectory(${FATFS_SD_PATH}/src build_sd_lib)
 add_subdirectory(${PICOMP3LIB_PATH}/src picomp3lib_build)
 
+# the Helix AAC-LC decoder (lib/helixaac: a movie's AAC sound), its memory the MP3 decoder's pool
+set(HELIXAAC_PATH ${CMAKE_CURRENT_LIST_DIR}/lib/helixaac)
+add_library(helixaac STATIC
+    ${HELIXAAC_PATH}/aacdec.c ${HELIXAAC_PATH}/aactabs.c ${HELIXAAC_PATH}/bitstream.c ${HELIXAAC_PATH}/buffers.c
+    ${HELIXAAC_PATH}/dct4.c ${HELIXAAC_PATH}/decelmnt.c ${HELIXAAC_PATH}/dequant.c ${HELIXAAC_PATH}/fft.c
+    ${HELIXAAC_PATH}/filefmt.c ${HELIXAAC_PATH}/huffman.c ${HELIXAAC_PATH}/hufftabs.c ${HELIXAAC_PATH}/imdct.c
+    ${HELIXAAC_PATH}/noiseless.c ${HELIXAAC_PATH}/pns.c ${HELIXAAC_PATH}/stproc.c ${HELIXAAC_PATH}/tns.c
+    ${HELIXAAC_PATH}/trigtabs.c)
+target_include_directories(helixaac PUBLIC ${HELIXAAC_PATH})
+target_compile_definitions(helixaac PRIVATE ARDUINO=1)
+target_compile_options(helixaac PRIVATE -O2 -w)
+
 # The card is on SPI: leave out the SD library's SDIO driver and crash recorder
 # (sd_stubs.c stands in, as in PicoSing)
 get_target_property(_sd_srcs no-OS-FatFS-SD-SDIO-SPI-RPi-Pico INTERFACE_SOURCES)
@@ -63,7 +75,7 @@ add_executable(picotube
 pico_generate_pio_header(picotube ${CMAKE_CURRENT_LIST_DIR}/msx_bus.pio)
 
 pico_set_program_name(picotube "picotube")
-pico_set_program_version(picotube "1.13")
+pico_set_program_version(picotube "1.14")
 pico_enable_stdio_uart(picotube 0)
 pico_enable_stdio_usb(picotube 0)
 
@@ -79,6 +91,7 @@ target_link_libraries(picotube
     pico_audio_i2s
     no-OS-FatFS-SD-SDIO-SPI-RPi-Pico
     picomp3lib
+    helixaac
 )
 
 # The MP3 decoder's state comes from the arena (as in PicoAmp and PicoSing)

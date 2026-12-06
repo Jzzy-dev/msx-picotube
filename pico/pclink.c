@@ -122,7 +122,7 @@ static void list_done(web_t *w, bool ok)
 {
     if (!ok) { fail(err_text(w)); return; }
     nsrc = 0;
-    char *t = (char *)(pt_buf + PT_TEXT_BANK * PT_BANK_SIZE);
+    char *t = (char *)(pt_buf + PT_TEXT_MEM * PT_BANK_SIZE);
     size_t o = 0;
     char *line = list_buf;
     while (*line && nsrc < MAX_SRC)

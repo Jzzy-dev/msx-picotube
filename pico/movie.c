@@ -59,6 +59,7 @@ static bool mounted;
 typedef struct
 {
     char name[64]; char kind; uint32_t size, ms; char ref[168];
+    uint32_t day;                       // when it came (YYYYMMDD; PicoAmp 1.14's list), 0: not known
     uint8_t scr, bw, bh;                // how it was made (its 'M' and 'N'), 0: not known
     uint16_t snd, lim, avg;             // the sound's kbit/s, the limit's KB/s, KB/s on average
     bool note;
@@ -121,7 +122,7 @@ static uint32_t mv_tell(void) { return is_mem ? mem_at : (uint32_t)f_tell(&f); }
 static uint32_t mv_size(void) { return is_mem ? title_ptv_size : (uint32_t)f_size(&f); }
 static void mv_close(void) { if (is_mem) is_mem = false; else f_close(&f); }
 static char net_url[320];
-static bool open_, eof, paused, have_snd, snd_inside, snd_opened, ended, starting;
+static bool open_, eof, paused, have_snd, snd_inside, snd_aac, snd_opened, ended, starting;
 static int open_step;               // the network: 1 its end (where 'K' is), 2 'K', 3 the start
 static uint32_t k_at;
 static char title[64];
@@ -192,12 +193,19 @@ static uint32_t seen_size, seen_ms;
 static ent_t seen;                      // (all of it: how it was made)
 // YouTube: PicoTube's choices for the movies the PC makes (R V L S in its list), the page
 static int yo_rate, yo_mode, yo_light, yo_snd, yt_page = 1;
-static const int yo_rates[4] = { 64, 48, 32, 0 }, yo_snds[3] = { 96, 64, 128 };   // (0: MAX, no limit)
+static const int yo_rates[4] = { 64, 48, 32, 0 }, yo_snds[4] = { 96, 64, 128, 0 };   // (rates 0: MAX, no limit; sound 0: AAC, the video's own)
 static bool yo_rate_set;                // (R pressed: else MAX over the USB cable, 64 over the WiFi)
-static bool yo_snd_set;                 // (S pressed: else 128 kbit/s over the USB cable, 96 over the WiFi)
-static const char *const yo_modes[3] = { "s8", "s5", "s5l" }, *const yo_mnames[3] = { "SCREEN 8", "SCREEN 5", "SCREEN 5 LARGE" };
+static bool yo_snd_set;                 // (S pressed: else AAC over the USB cable, MP3 96 kbit/s over the WiFi)
+// (the bigger pictures: each step 10% wider and taller)
+#define YO_MODES 9
+static const char *const yo_modes[YO_MODES] = { "s8", "s8x110", "s8x121", "s8x133", "s5", "s5l", "s5x110", "s5x121", "s5x133" },
+                  *const yo_mnames[YO_MODES] = { "SCREEN 8", "SCREEN 8 140X116", "SCREEN 8 156X128", "SCREEN 8 172X140",
+                                                 "SCREEN 5", "SCREEN 5 LARGE", "SCREEN 5 212X158", "SCREEN 5 232X174", "SCREEN 5 252X192" };
 // D: the entry to delete once Y says so (-1: none); the PC's answer awaited
 static int del_i = -1;
+// E: the YouTube video to make anew (its preview replaced) once Y says so (-1: none)
+static int anew_i = -1;
+static bool make_anew;
 static bool del_wait;
 static char del_name[64];
 // G: keep a YouTube preview on the PC (its History: the last 5) in its movie folder;
@@ -303,6 +311,22 @@ static void hms(char *o, size_t n, uint32_t ms)
     if (s >= 3600u) snprintf(o, n, "%u:%02u:%02u", (unsigned)(s / 3600u), (unsigned)(s / 60u % 60u), (unsigned)(s % 60u));
     else snprintf(o, n, "%02u:%02u", (unsigned)(s / 60u), (unsigned)(s % 60u));
 }
+
+// PicoAmp's list: the day the movie just added came
+static void dated(uint32_t day)
+{
+    if (n_ent && ents[n_ent - 1].kind == 'n') ents[n_ent - 1].day = day;
+}
+
+// a folder of PicoAmp on the PC: PC_PAGE at a time ("More", "Previous ones"), in the
+// order O chooses (PicoAmp sorts the whole folder)
+#define PC_PAGE (MAX_ENT - 3)           // (with "..", "Previous ones", "More")
+static uint16_t pc_from;
+static uint8_t pc_sort;                 // pc_sorts' index
+static const char pc_sorts[] = "ndslv";
+static const char *const pc_sort_txt[] = { "THE NAME", "THE DATE ADDED (THE NEWEST FIRST)", "THE SIZE (THE BIGGEST FIRST)",
+                                           "THE LENGTH (THE LONGEST FIRST)", "THE SCREEN (5, THEN 8; THE BIGGEST FIRST)" };
+static void pc_first(void) { pc_from = 0; media_page(0, PC_PAGE, pc_sorts[pc_sort]); }
 
 // the list's ".." (the first, or after the card's network entry), -1: none
 static int up_index(void)
@@ -501,7 +525,8 @@ static void list_card(void)
 // PicoAmp's "On the card" list asks over the USB cable (net/link.c):
 //   "V"                    the partitions: "v 0: LABEL" each
 //   "L PATH\tFROM"          a folder from its FROM-th: "d NAME", "f SIZE MS SCREEN BW BH
-//                          SOUND LIMIT AVG\tLINK\tNAME" (a .PTV), then "+ NEXT" (more) or "."
+//                          SOUND LIMIT AVG DATE\tLINK\tNAME" (a .PTV; DATE YYYYMMDD, 1.14 on),
+//                          then "+ NEXT" (more) or "."
 //   "D PATH"               deletes a movie: "ok", "e WHY"
 // a movie's header for it: 'M', 'N', 'U' read a packet at a time (little RAM)
 static void pc_info(const char *path, uint32_t *ms, ent_t *e, char *src, size_t sn)
@@ -600,8 +625,9 @@ static size_t card_answer(const char *q, char *out, size_t cap)
         memset(&e, 0, sizeof e);
         snprintf(full, sizeof full, "%s/%s", pth, fi.fname);
         pc_info(full, &ms, &e, src, sizeof src);
-        PUT("f %lu %lu %u %u %u %u %u %u\t%s\t%s\n", (unsigned long)fi.fsize, (unsigned long)ms, e.scr, e.bw, e.bh,
-            e.snd, e.note ? e.lim : 0, e.avg, src, fi.fname);
+        PUT("f %lu %lu %u %u %u %u %u %u %lu\t%s\t%s\n", (unsigned long)fi.fsize, (unsigned long)ms, e.scr, e.bw, e.bh,
+            e.snd, e.note ? e.lim : 0, e.avg, fi.fdate ? (unsigned long)((fi.fdate >> 9) + 1980u) * 10000ul + (unsigned long)(fi.fdate >> 5 & 15u) * 100ul + (fi.fdate & 31u) : 0ul,
+            src, fi.fname);
     }
     f_closedir(&dd);
     if (more) PUT("+ %ld\n", i); else PUT(".\n");
@@ -614,6 +640,7 @@ static size_t card_answer(const char *q, char *out, size_t cap)
 static void list_sources(void)
 {
     media_made = made_info;
+    media_dated = dated;
     level = LV_SOURCES;
     n_ent = 0;
     add_ent(".. (the card)", "", 'u', 0, 0);
@@ -643,6 +670,16 @@ static void folder_start(void)
     n_ent = 0;
     add_ent("..", "", 'u', 0, 0);
     waiting = true;
+}
+
+// the PC's folder now again: another page of it, another order
+static void pc_again(uint16_t from)
+{
+    folder_start();
+    pc_from = from;
+    media_page(from, PC_PAGE, pc_sorts[pc_sort]);
+    if (!media_again(add_ent)) { waiting = false; fail("BUSY"); return; }
+    news("ASKING ...");
 }
 
 static void open_entry(int i);
@@ -755,7 +792,7 @@ static void take_m(void)
     uint32_t t = le32(pk + 6);
     if (t) total_ms = t;
     size_t at = 12;
-    if (version >= 2 && pend_len >= 15) { snd_inside = pk[12] & 1; at = 15; }
+    if (version >= 2 && pend_len >= 15) { snd_inside = pk[12] & 1; snd_aac = (pk[12] & 2) != 0; at = 15; }
     size_t n = pend_len - at;
     if (n) snprintf(title, sizeof title, "%.*s", (int)(n > 63 ? 63 : n), (const char *)pk + at);
 }
@@ -768,7 +805,7 @@ static bool take(void)
         if (!have_snd) { pend = false; return true; }
         if (!snd_opened)
         {
-            snd_opened = snd_open_stream(le32(pk));
+            snd_opened = snd_open_stream(le32(pk), snd_aac);
             snd_volume(volume);
             if (paused) snd_pause(true);
             if (!snd_opened) { have_snd = false; clk_t0 = plat_ms() - le32(pk); pend = false; return true; }
@@ -828,7 +865,7 @@ static void reset_movie(const char *name)
     reopen_pos = 0;
     reopen_n = 0;
     have_pic = new_pic = false;
-    snd_inside = snd_opened = have_snd = false;
+    snd_inside = snd_aac = snd_opened = have_snd = false;
     memset(&dec, 0, sizeof dec);
     keys = 0;
     indexed = false;
@@ -1061,8 +1098,9 @@ static void make_start(const char *id, const char *name)
 {
     char o[64];
     if (!yo_rate_set) yo_rate = link_usb() ? 3 : 0;
-    if (!yo_snd_set) yo_snd = link_usb() ? 2 : 0;
-    snprintf(o, sizeof o, "&r=%d&m=%s&b=%d&k=%d&p=1", yo_rates[yo_rate], yo_modes[yo_mode], yo_light, yo_snds[yo_snd]);
+    if (!yo_snd_set) yo_snd = link_usb() ? 3 : 0;
+    snprintf(o, sizeof o, "&r=%d&m=%s&b=%d&k=%d&p=1%s", yo_rates[yo_rate], yo_modes[yo_mode], yo_light, yo_snds[yo_snd], make_anew ? "&new=1" : "");
+    make_anew = false;
     if (!yt_get(id, o)) { make_seq = false; fail(yt_error()); end_try = -2; return; }
     making = true;
     make_st = MK_GET;
@@ -1447,6 +1485,7 @@ static void open_entry(int i)
         snprintf(path_txt, sizeof path_txt, "%s", e.name);
         news("ASKING ...");
         folder_start();
+        pc_first();
         if (!media_open(atoi(e.ref), add_ent)) { waiting = false; fail("BUSY"); }
         return;
     case 'd':
@@ -1455,6 +1494,7 @@ static void open_entry(int i)
         snprintf(path_txt + l, sizeof path_txt - l, " / %s", e.name);
         news("ASKING ...");
         folder_start();
+        pc_first();
         if (!media_enter(e.ref, add_ent)) { waiting = false; fail("TOO DEEP"); }
         return;
     }
@@ -1512,6 +1552,12 @@ static void open_entry(int i)
         list_card();
         return;
     case 'Q':                                                       // a big folder's next / previous ones
+        if (level == LV_FOLDER)
+        {
+            int f = (int)pc_from + (e.ref[0] == '+' ? PC_PAGE : -PC_PAGE);
+            pc_again((uint16_t)(f < 0 ? 0 : f));
+            return;
+        }
         card_page += e.ref[0] == '+' ? 1 : -1;
         if (card_page < 0) card_page = 0;
         list_card();
@@ -1547,6 +1593,7 @@ static void open_entry(int i)
         if (media_at_top()) { list_sources(); return; }
         { char *sl = strrchr(path_txt, '/'); if (sl && sl > path_txt + 1) sl[-1] = 0; }
         folder_start();
+        pc_first();
         if (!media_up(add_ent)) { waiting = false; list_sources(); }
         return;
     }
@@ -1872,6 +1919,24 @@ static void edit_key(int k)
     new_pic = true;
 }
 
+// E, Y: made anew by the PC with the choices now (R V L S); the one that plays of it stops
+static void anew_now(void)
+{
+    int i = anew_i;
+    anew_i = -1;
+    status[0] = 0;
+    if (i < 0 || i >= n_ent) return;
+    char id[24], nm[64];
+    snprintf(id, sizeof id, "%s", yt_id_of(ents[i].kind, ents[i].ref));
+    snprintf(nm, sizeof nm, "%s", ents[i].name);
+    if (!id[0]) return;
+    if (making && strcmp(make_id, id)) { fail("THE PC IS MAKING ANOTHER"); return; }
+    if ((open_ || starting) && is_net && strstr(play_ref, id)) { movie_stop(); paused = false; ended = false; have_pic = false; }
+    make_seq = false;
+    make_anew = true;
+    make_start(id, nm);
+}
+
 static void delete_now(void)
 {
     int i = del_i;
@@ -1991,6 +2056,14 @@ static void browser_key(int k)
 {
     if (editing) { edit_key(k); return; }
     if (k >= 'a' && k <= 'z') k -= 32;
+    if (anew_i >= 0)
+    {
+        // MAKE IT ANEW ...? Y: yes, any other key no
+        if (k == 'Y') anew_now();
+        else { anew_i = -1; status[0] = 0; }
+        new_pic = true;
+        return;
+    }
     if (del_i >= 0)
     {
         // DELETE ...? Y: yes, any other key no
@@ -2080,6 +2153,21 @@ static void browser_key(int k)
         new_pic = true;
         return;
     }
+    if (k == 'E' && n_ent && !waiting && !yt_wait && !del_wait)
+    {
+        // a YouTube video (its results, the history, a playlist): asked first
+        const ent_t *e = &ents[cur];
+        if (yt_id_of(e->kind, e->ref)[0] && pclink_pc()[0])
+        {
+            char l[BR_COLS + 1];
+            anew_i = cur;
+            snprintf(l, sizeof l, "MAKE %.18s ANEW? THE PC'S HISTORY COPY IS REPLACED. Y: YES", e->name);
+            fail(l);
+        }
+        else fail("E: A YOUTUBE VIDEO (MADE ANEW WITH THE CHOICES R V L S)");
+        new_pic = true;
+        return;
+    }
     if (k == 'D' && n_ent && !waiting && !yt_wait && !del_wait)
     {
         const ent_t *e = &ents[cur];
@@ -2098,9 +2186,9 @@ static void browser_key(int k)
     {
         bool ch = true;
         if (k == 'R') { yo_rate = (yo_rate + 1) % 4; yo_rate_set = true; }
-        else if (k == 'V') yo_mode = (yo_mode + 1) % 3;
+        else if (k == 'V') yo_mode = (yo_mode + 1) % YO_MODES;
         else if (k == 'L') yo_light = yo_light >= 3 ? -2 : yo_light + 1;
-        else if (k == 'S') { if (!yo_snd_set) yo_snd = link_usb() ? 2 : 0; yo_snd = (yo_snd + 1) % 3; yo_snd_set = true; }
+        else if (k == 'S') { if (!yo_snd_set) yo_snd = link_usb() ? 3 : 0; yo_snd = (yo_snd + 1) % 4; yo_snd_set = true; }
         else if (k == 'N' || k == 'P')
         {
             for (int i = 0; i < n_ent; i++)
@@ -2108,6 +2196,14 @@ static void browser_key(int k)
         }
         else ch = false;
         if (ch) { new_pic = true; return; }
+    }
+    if (k == 'O')
+    {
+        // PicoAmp's folder: the next order (from its first page)
+        if (level == LV_FOLDER && media_in_pc() && !waiting) { pc_sort = (uint8_t)((pc_sort + 1) % 5); pc_again(0); }
+        else if (!waiting) fail("O: THE ORDER OF A FOLDER OF PICOAMP ON THE PC");
+        new_pic = true;
+        return;
     }
     int last = n_ent - 1;
     switch (k)
@@ -2485,7 +2581,22 @@ void movie_poll(uint32_t now)
         waiting = false;
         if (media_state() == MEDIA_FAILED) fail(media_error());
         else if (level == LV_SOURCES) list_sources();
-        else publish();
+        else
+        {
+            // (PicoAmp's big folder: the other pages)
+            if (level == LV_FOLDER && media_in_pc())
+            {
+                if (pc_from) add_ent("Previous ones", "-", 'Q', 0, 0);
+                if (media_more()) add_ent("More", "+", 'Q', 0, 0);
+                if (pc_from || media_more() || pc_sort)
+                {
+                    char l[80];
+                    snprintf(l, sizeof l, "%u-%u, BY %s (O)", pc_from + 1u, pc_from + (unsigned)(n_ent - 1 - (pc_from ? 1 : 0) - (media_more() ? 1 : 0)), pc_sort_txt[pc_sort]);
+                    news(l);
+                }
+            }
+            publish();
+        }
     }
     if (starting) net_opening();
     yt_poll();
@@ -2501,6 +2612,14 @@ void movie_poll(uint32_t now)
     if (!open_) return;
     if (have_snd) snd_pump();
     int32_t t = clock_ms();
+    // a picture early by what the MSX takes to show it: on average half a copy for the
+    // one under way, its own copy, half a refresh (PAL: 20 ms). So it is on the screen
+    // when its sound plays, the bigger pictures (longer copies) too
+    int32_t lead = (int32_t)(pt_copy_us() * 3u / 2000u) + 10;
+    if (lead > 250) lead = 250;
+#ifdef SIM_NO_LEAD
+    lead = 0;                           // (the simulator: as before, to compare)
+#endif
     for (int i = 0; i < PER_POLL && !eof; i++)
     {
         if (!pend)
@@ -2510,7 +2629,7 @@ void movie_poll(uint32_t now)
             if (r == 0) { eof = true; if (snd_inside) snd_feed_end(); break; }
             pend = true;
         }
-        if (pend_type == 'F' && !dropping && (int32_t)pend_ms() > t) break;     // its time has not come
+        if (pend_type == 'F' && !dropping && (int32_t)pend_ms() > t + lead) break;     // its time has not come
         if (!take()) break;                                 // (the sound has no room yet)
     }
     if (eof && !have_snd && (uint32_t)t > total_ms + 500u) ended = true;
@@ -2677,17 +2796,18 @@ static const char *const help_txt2[] = {
     "  ON THE CARD A MOVIE NEEDS NO WIFI AT ALL (PICOAMP'S LIST FOR THE CARD, F HERE).",
     "",
     "\x02YOUTUBE: THE CHOICES IN ITS LIST (FOR THE NEXT MOVIE THE PC MAKES)",
-    "  R  THE LIMIT: 64, 48, 32 KB/S OR MAX (THE USB CABLE: MAX AND SOUND 128 AT FIRST)",
-    "  V  SCREEN 8 128 X 106, SCREEN 5 128 X 106, SCREEN 5 LARGE 192 X 144",
-    "  L  THE LIGHT: -2 (DARKER) TO +3 (LIGHTER)    S  THE SOUND: 96, 64 OR 128 KBIT/S",
+    "  R  THE LIMIT: 64, 48, 32 KB/S OR MAX (THE USB CABLE: MAX AND SOUND AAC AT FIRST)",
+    "  V  THE SIZE: SCREEN 8 128 X 106 TO 172 X 140, SCREEN 5 128 X 106 TO 252 X 192",
+    "  L  THE LIGHT: -2 (DARKER) TO +3 (LIGHTER)    S  THE SOUND: MP3 96, 64, 128 OR AAC",
     "  N P  THE NEXT / PREVIOUS 15 RESULTS    C  THE COVERS (SCREEN 8, 9 A PAGE)",
+    "  E  MADE ANEW WITH THE CHOICES NOW (ASKS FIRST: THE PC'S PREVIEW IS REPLACED)",
     "  IT STARTS WHILE THE PC STILL MAKES IT (NO SEEKING UNTIL IT IS DONE). A PREVIEW:",
     "  THE PC KEEPS THE LAST 5 (HISTORY); G KEEPS ONE IN ITS MOVIE FOLDER FOR GOOD.",
     "",
     "\x02" "DELETING (D)",
     "  ON THE CARD: GONE. ON THE PC: INTO ITS RECYCLE BIN. Y CONFIRMS, ANOTHER KEY NOT.",
     "",
-    "\x03PICOTUBE 1.13 - THE MOVIES: PICOAMP FOR WINDOWS (Y), OR TOOLS/PTV_CONVERT.PY",
+    "\x03PICOTUBE 1.14 - THE MOVIES: PICOAMP FOR WINDOWS (Y), OR TOOLS/PTV_CONVERT.PY",
 };
 
 static const char *const help_txt3[] = {
@@ -2709,12 +2829,16 @@ static const char *const help_txt3[] = {
     "  .PTV MOVIES, YOUTUBE LINKS, A SERVER'S ADDRESSES; THE REST IS SKIPPED).",
     "  THE PC'S: PICOAMP'S VIDEOS\\PICOTUBE\\PLAYLISTS (ITS .PTV MOVIES, YOUTUBE",
     "  LINKS) SHOW AT THE PLAYLISTS' END: ENTER COPIES ONE ONTO THE CARD.",
+    "",
+    "\x02THE ORDER (A FOLDER OF PICOAMP ON THE PC, 32 A PAGE: MORE, PREVIOUS ONES)",
+    "  O: BY THE NAME, THE DATE ADDED, THE SIZE, THE LENGTH (THE NEWEST, BIGGEST,",
+    "  LONGEST FIRST), THE SCREEN. THE LAST COLUMN: THE DATE OR THE SCREEN THEN.",
 };
 
 static void help_row(int y, br_row *r)
 {
     row_clear(r);
-    static const char *const ttl[] = { "HELP 1 OF 3: THE KEYS", "HELP 2 OF 3: THE QUALITY, YOUTUBE", "HELP 3 OF 3: THE QUEUE, PLAYLISTS" };
+    static const char *const ttl[] = { "HELP 1 OF 3: THE KEYS", "HELP 2 OF 3: THE QUALITY, YOUTUBE", "HELP 3 OF 3: THE QUEUE, PLAYLISTS, THE ORDER" };
     if (y == 0) { title_bar(r, ttl[help_page], NULL); return; }
     if (y == 25) { br_put(r, 1, "LEFT RIGHT  THE OTHER PAGES     ESC ? X  CLOSE     T  THE MENU", P_GREY_L, 83); return; }
     int k = y - 2;
@@ -2818,19 +2942,24 @@ static void browser_row(int y, br_row *r)
         // YouTube: PicoTube's choices for the movie the PC makes
         char l[BR_COLS + 1];
         if (!yo_rate_set) yo_rate = link_usb() ? 3 : 0;
-        if (!yo_snd_set) yo_snd = link_usb() ? 2 : 0;
-        char rt[16];
+        if (!yo_snd_set) yo_snd = link_usb() ? 3 : 0;
+        char rt[16], sn[16];
         if (yo_rates[yo_rate]) snprintf(rt, sizeof rt, "%d KB/S", yo_rates[yo_rate]); else snprintf(rt, sizeof rt, "MAX");
-        snprintf(l, sizeof l, "R LIMIT %s   V %s   L LIGHT %+d   S SOUND %d KBIT/S   N P PAGES",
-                 rt, yo_mnames[yo_mode], yo_light, yo_snds[yo_snd]);
+        if (yo_snds[yo_snd]) snprintf(sn, sizeof sn, "%d KBIT/S", yo_snds[yo_snd]); else snprintf(sn, sizeof sn, "AAC");
+        snprintf(l, sizeof l, "R LIMIT %s   V %s   L LIGHT %+d   S SOUND %s   N P PAGES",
+                 rt, yo_mnames[yo_mode], yo_light, sn);
         br_put(r, 2, l, P_YELLOW, 82);
     }
     else if (y == 1)
     {
-        br_put(r, 2, "NAME", P_GREY, 10);
-        br_put(r, 63, "KB/S", P_GREY, 4);
-        br_put(r, 69, "LENGTH", P_GREY, 6);
-        br_put(r, 81, "SIZE", P_GREY, 4);
+        // (PicoAmp's folder: the order's column white; the last one the size, the date or the screen)
+        char so = level == LV_FOLDER && media_in_pc() ? pc_sorts[pc_sort] : 0;
+        br_put(r, 2, "NAME", so == 'n' ? P_WHITE : P_GREY, 10);
+        br_put(r, 62, "KB/S", P_GREY, 4);
+        br_put(r, 67, "LENGTH", so == 'l' ? P_WHITE : P_GREY, 6);
+        if (so == 'd') br_put(r, 80, "ADDED", P_WHITE, 5);
+        else if (so == 'v') br_put(r, 79, "SCREEN", P_WHITE, 6);
+        else br_put(r, 81, "SIZE", so == 's' ? P_WHITE : P_GREY, 4);
     }
     else if (y < 2 + BR_LIST)
     {
@@ -2857,13 +2986,19 @@ static void browser_row(int y, br_row *r)
         }
         if (!folder && e->ms) hms(d, sizeof d, e->ms);
         if (!folder && e->size) snprintf(z, sizeof z, "%lu KB", (unsigned long)((e->size + 1023u) / 1024u));
+        if (!folder && e->kind == 'n' && level == LV_FOLDER && media_in_pc())
+        {
+            char so = pc_sorts[pc_sort];
+            if (so == 'd') { if (e->day) snprintf(z, sizeof z, "%04lu-%02lu-%02lu", (unsigned long)(e->day / 10000u), (unsigned long)(e->day / 100u % 100u), (unsigned long)(e->day % 100u)); else z[0] = 0; }
+            else if (so == 'v') { if (e->scr) snprintf(z, sizeof z, "%u %uX%u", e->scr, e->bw, e->bh); else z[0] = 0; }
+        }
         if (e->kind == 'y') snprintf(z, sizeof z, "%s", making && !strcmp(e->ref, make_id) ? "THE PC.." : "YOUTUBE");
         if (e->src) snprintf(z, sizeof z, "%s", e->src == 'm' ? "CARD" : e->src == 'p' ? "PC" : e->src == 'u' ? "SERVER" : making && !strcmp(e->ref, make_id) ? "THE PC.." : "YOUTUBE");
         if (e->kept) { snprintf(q, sizeof q, "KEPT"); qc = P_YELLOW; }
         if (plays) br_put(r, 0, ">", P_GREEN, 1);
         br_put(r, 2, nm, folder ? P_YELLOW : plays ? P_GREEN : P_WHITE, 58);
-        br_put(r, 67 - (int)strlen(q), q, qc, 6);
-        br_put(r, 75 - (int)strlen(d), d, P_GREEN, 8);
+        br_put(r, 66 - (int)strlen(q), q, qc, 6);
+        br_put(r, 73 - (int)strlen(d), d, P_GREEN, 8);
         br_put(r, 85 - (int)strlen(z), z, P_GREEN, 10);
         if (on) { r->bg = P_CYAN; memset(r->fg, P_NAVY, BR_COLS); }
         if (on && !folder && e->kind != 'y') { snprintf(seen_name, sizeof seen_name, "%s", e->name); seen_size = e->size; seen_ms = e->ms; seen = *e; }
@@ -2924,8 +3059,14 @@ static void browser_row(int y, br_row *r)
     else br_put(r, 1, "UP DOWN LEFT RIGHT  ENTER OPEN  BS BACK  ESC THE PLAYER  F PICOAMP'S NEW  ? HELP", P_GREY_L, 83);
 }
 
+// (the simulator: each slot's picture's time, and the sound clock: how far from its sound
+// a picture is when the MSX shows it)
+int32_t movie_dbg_slot_ms[4] = { -1, -1, -1, -1 };
+int32_t movie_dbg_clock(void) { return open_ && !paused ? clock_ms() : -1; }
+
 bool movie_frame(uint8_t *slot, int slot_no, uint32_t now, bool force, int mode)
 {
+    if (slot_no >= 0 && slot_no < 4) movie_dbg_slot_ms[slot_no] = open_ && have_pic ? (int32_t)dec.ms : -1;
     static uint32_t last;
     if (cov_on())
     {

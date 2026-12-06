@@ -61,14 +61,14 @@ bool snd_open(const char *path, uint32_t *total_s)
     return true;
 }
 
-bool snd_open_stream(uint32_t base)
+bool snd_open_stream(uint32_t base, bool aac)
 {
     snd_close();
     if (!ok) return false;
     r_head = r_tail = 0;
     r_end = false;
     pva_track_info_t info;
-    if (pva_dec_open_stream(&info) != PVA_OK) return false;
+    if ((aac ? pva_dec_open_stream_aac(&info) : pva_dec_open_stream(&info)) != PVA_OK) return false;
     is_stream = true;
     offset_ms = 0;
     base_ms = (int32_t)base;

@@ -85,8 +85,11 @@ void snd_seek(uint32_t ms) { offset = (int32_t)(ms / 1000u * 1000u); t0 = plat_m
 void snd_volume(int v) { vol = v; }
 
 static uint32_t fed_ms(void) { return (uint32_t)((uint64_t)fed * 8u / kbps); }
-bool snd_open_stream(uint32_t base_ms)
+static bool aac_;
+bool snd_open_stream(uint32_t base_ms, bool aac)
 {
+    aac_ = aac;
+    if (aac) kbps = 128;                    // (AAC: no rate in its frames; YouTube's is 128 kbit/s)
     open_ = 1; stream_ = 1; paused = 0; fed = 0; fed_end = false;
     offset = (int32_t)base_ms; t0 = plat_ms(); ring_t0 = 0;
     return true;
@@ -99,7 +102,7 @@ size_t snd_room(void)
 }
 void snd_feed(const uint8_t *p, size_t n)
 {
-    if (!fed && n >= 3 && p[0] == 0xFF)
+    if (!fed && n >= 3 && p[0] == 0xFF && !aac_)
     {
         static const unsigned br[16] = { 0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0 };
         unsigned b = br[p[2] >> 4];

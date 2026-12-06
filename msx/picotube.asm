@@ -1206,7 +1206,7 @@ msx1:
 txt_msx1:
         db "PicoTube needs an MSX2.",0
 txt_title:
-        db "PicoTube 1.13 - video for the MSX2 with the PicoVerse 2350",13,10
+        db "PicoTube 1.14 - video for the MSX2 with the PicoVerse 2350",13,10
         db "Frame interrupt: ",0
 txt_hz: db " Hz.  ",0
 txt_pico_ok:

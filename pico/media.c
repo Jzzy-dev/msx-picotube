@@ -53,6 +53,10 @@ static struct
     uint16_t ll;
     char     url[280], body[700], dgram[360];
     char     err[32];
+    uint16_t pg_from;                   // PicoAmp's folder: from its pg_from-th, pg_n of them (0: all),
+    uint8_t  pg_n;                      // in the order pg_sort ('n' 'd' 's' 'l' 'v'); "+ NEXT": more
+    char     pg_sort;
+    bool     pg_more;
 } M;
 
 static void pct(char *out, size_t n, const char *s);
@@ -101,6 +105,10 @@ const char *media_error(void) { return M.err; }
 int media_count(void) { return M.nsrv; }
 const char *media_name(int i) { return i >= 0 && i < M.nsrv ? M.srv_name[i] : ""; }
 bool media_at_top(void) { return !M.stk[0]; }
+bool media_in_pc(void) { return M.src == 0 && M.have_pc && M.src < M.nsrv; }
+void media_page(uint16_t from, uint8_t n, char sort) { M.pg_from = from; M.pg_n = n; M.pg_sort = sort; }
+bool media_more(void) { return M.pg_more; }
+void (*media_dated)(uint32_t day);
 bool media_is_pc(int i) { return i == 0 && M.have_pc; }
 
 static void web_done(web_t *ww, bool ok) { (void)ww; if (M.web_st) M.web_st = ok ? 1 : 2; }
@@ -516,6 +524,12 @@ static void pc_line(void)
         if (sscanf(l + 2, "%d %d %d %u %u %u", &sc, &w, &h, &sn, &li, &av) >= 3 && media_made) media_made(sc, w, h, sn, li, av);
         return;
     }
+    if (l[0] == '+') { M.pg_more = true; return; }
+    if (l[0] == 't')
+    {
+        if (media_dated) media_dated((uint32_t)strtoul(l + 2, NULL, 10));
+        return;
+    }
     if (l[0] == 'd')
     {
         emit(l + 2, l + 2, 'd', 0, 0);
@@ -557,6 +571,9 @@ static bool ask(void)
         snprintf(path, sizeof path, "%s", M.n_stk);
         for (char *p = path; *p; p++) if (*p == SEP) *p = '/';
         pct(M.url, sizeof M.url, path);
+        size_t ul = strlen(M.url);
+        if (M.pg_n) snprintf(M.url + ul, sizeof M.url - ul, "&from=%u&n=%u&sort=%c", M.pg_from, M.pg_n, M.pg_sort ? M.pg_sort : 'n');
+        M.pg_more = false;
         M.ll = 0;
         if (!web_start(&w, M.url, NULL, 0, pc_body, web_done, false)) return false;
         M.web_st = -1;
@@ -610,6 +627,15 @@ bool media_enter(const char *id, media_add_fn fn)
     if (strlen(M.stk) + strlen(id) + 2u > STK_LEN) return false;
     add = fn;
     snprintf(M.n_stk, STK_LEN, "%s%s%s", M.stk, M.stk[0] ? "\x1e" : "", id);
+    browse();
+    return true;
+}
+
+bool media_again(media_add_fn fn)
+{
+    if (M.job != J_NONE || M.src >= M.nsrv) return false;
+    add = fn;
+    snprintf(M.n_stk, STK_LEN, "%s", M.stk);
     browse();
     return true;
 }

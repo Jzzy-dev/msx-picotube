@@ -1,3 +1,4 @@
+#include <time.h>
 // PicoTube - tests/host_ff.c - FatFs on the PC's files (see hostinc/ff.h)
 #include <stdlib.h>
 #include <string.h>
@@ -68,6 +69,7 @@ FRESULT f_readdir(FF_DIR *dp, FILINFO *fi)
     struct stat st;
     fi->fattrib = (!stat(full, &st) && S_ISDIR(st.st_mode)) ? AM_DIR : 0;
     fi->fsize = (FSIZE_t)st.st_size;
+    { struct tm *tm = localtime(&st.st_mtime); fi->fdate = tm ? (uint16_t)((tm->tm_year - 80) << 9 | (tm->tm_mon + 1) << 5 | tm->tm_mday) : 0; fi->ftime = 0; }
     return FR_OK;
 }
 FRESULT f_closedir(FF_DIR *dp) { if (dp->d) closedir((DIR *)dp->d); dp->d = NULL; return FR_OK; }
@@ -83,6 +85,7 @@ FRESULT f_stat(const char *path, FILINFO *fi)
     host_path(h, sizeof h, path);
     if (stat(h, &st)) return FR_NO_FILE;
     fi->fsize = (FSIZE_t)st.st_size;
+    { struct tm *tm = localtime(&st.st_mtime); fi->fdate = tm ? (uint16_t)((tm->tm_year - 80) << 9 | (tm->tm_mon + 1) << 5 | tm->tm_mday) : 0; fi->ftime = 0; }
     fi->fattrib = S_ISDIR(st.st_mode) ? AM_DIR : 0;
     return FR_OK;
 }

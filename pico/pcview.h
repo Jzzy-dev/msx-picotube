@@ -47,4 +47,6 @@ unsigned pcview_copied_pct(void);       // of the picture's bytes, how many the 
 // (the tests) the picture in a slot: place (x in bytes), bytes a row, rows, screen
 bool pcview_slot_pic(int slot_no, int *x, int *y, int *wb, int *h, int *screen);
 const char *pcview_dbg_text(int slot_no, int line);
+unsigned pcview_dbg_line_at(int slot_no);
+void pcview_dbg_pic(int slot_no, const uint8_t *slot, uint8_t *o);   // (the simulator: the picture out of the slot)
 bool pcview_dbg_player_row(int slot_no, int page, int y, uint8_t *row);

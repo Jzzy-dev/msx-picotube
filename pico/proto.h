@@ -48,7 +48,9 @@
 #define PT_VERSION      0x06
 
 #define PT_BANK_SIZE    16384u
-#define PT_SLOTS        3u
+// (two slots, room for the bigger pictures; the MSX still selects banks 12 and 13
+// for the test and the text, which are 8 and 9 in the memory)
+#define PT_SLOTS        2u
 #define PT_SLOT_BANKS   4u
 #define PT_SLOT_SIZE    (PT_SLOT_BANKS * PT_BANK_SIZE)
 #define PT_TAB_OFFSET   (PT_SLOT_SIZE - 1024u)    // page p's list at + p * PT_TAB_SIZE
@@ -57,7 +59,9 @@
 #define PT_PAL_OFFSET   (PT_SLOT_SIZE - 32u)
 #define PT_TEST_BANK    12u
 #define PT_TEXT_BANK    13u
-#define PT_NBANKS       14u
+#define PT_NBANKS       10u                         // (the memory's banks)
+#define PT_TEST_MEM     8u
+#define PT_TEXT_MEM     9u
 
 #define R_COPY          1
 #define R_FILL          2

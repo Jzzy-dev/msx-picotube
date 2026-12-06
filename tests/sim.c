@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <time.h>
 // PicoTube - tests/sim.c - the MSX ROM on a simulated MSX2, with the real
 // cartridge code (pico/app.c and the rest) and a simulated ESP-01 that
 // connects it to a pretend PicoAmp for Windows running the real encoder
@@ -141,6 +142,26 @@ static int qint(const char *req, const char *key, int def)
 }
 
 // a file with Range (bytes=a- or bytes=-n), paced by pc_tick
+// the pretend PicoAmp's folder: its entries, sorted as PicoAmp 1.14 sorts them
+typedef struct { char name[200]; bool dir; long size, mtime, ms; int scr; } fk_ent;
+static char fk_key = 'n';
+static int fk_cmp(const void *a, const void *b)
+{
+    const fk_ent *x = a, *y = b;
+    if (x->dir != y->dir) return x->dir ? -1 : 1;
+    long p = 0, q = 0;
+    if (!x->dir)
+        switch (fk_key)
+        {
+        case 'd': p = y->mtime; q = x->mtime; break;
+        case 's': p = y->size; q = x->size; break;
+        case 'l': p = y->ms; q = x->ms; break;
+        case 'v': p = x->scr; q = y->scr; break;
+        }
+    if (p != q) return p < q ? -1 : 1;
+    return strcasecmp(x->name, y->name);
+}
+
 static void send_file(fesp_conn_t *c, const char *req, const char *path)
 {
     FILE *fp = fopen(path, "rb");
@@ -379,25 +400,53 @@ static void pc_serve(fesp_conn_t *c, const char *req, size_t len)
         snprintf(full, sizeof full, "%s/%s", dir ? dir : ".", rel);
         if (strstr(req, "GET /movies/file")) { send_file(c, req, full); return; }
         fesp_outs(c, "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\n");
+        // (as PicoAmp 1.14: &sort= n d s l v, &from=, &n= a page, then "+ NEXT"; each movie's
+        // pretend length its size / 50, its screen 8 or 5 by its name, "t" the file's day)
         DIR *d = opendir(full);
         struct dirent *e;
-        char names[32][260];
+        static fk_ent fk[200];
         int n = 0;
-        while (d && (e = readdir(d)) && n < 32) if (e->d_name[0] != '.') snprintf(names[n++], 260, "%s", e->d_name);
-        if (d) closedir(d);
-        qsort(names, (size_t)n, 260, (int (*)(const void *, const void *))strcmp);
-        for (int i = 0; i < n; i++)
+        while (d && (e = readdir(d)) && n < 200)
         {
-            char f2[1000], line[400];
+            if (e->d_name[0] == '.') continue;
+            char f2[1000];
             struct stat st;
-            snprintf(f2, sizeof f2, "%s/%s", full, names[i]);
+            snprintf(f2, sizeof f2, "%s/%s", full, e->d_name);
             if (stat(f2, &st)) continue;
-            size_t l = strlen(names[i]);
-            if (S_ISDIR(st.st_mode)) snprintf(line, sizeof line, "d %s\n", names[i]);
-            else if (l > 4 && !strcasecmp(names[i] + l - 4, ".ptv")) snprintf(line, sizeof line, "f %ld 40000 %s\n", (long)st.st_size, names[i]);
-            else continue;
+            size_t l = strlen(e->d_name);
+            fk_ent *k = &fk[n];
+            k->dir = S_ISDIR(st.st_mode);
+            if (!k->dir && !(l > 4 && !strcasecmp(e->d_name + l - 4, ".ptv"))) continue;
+            snprintf(k->name, sizeof k->name, "%s", e->d_name);
+            k->size = (long)st.st_size;
+            k->mtime = (long)st.st_mtime;
+            k->ms = k->size / 50;
+            k->scr = (e->d_name[0] & 1) ? 5 : 8;
+            n++;
+        }
+        if (d) closedir(d);
+        char a[16] = "";
+        const char *qs = strstr(req, "sort=");
+        fk_key = qs ? qs[5] : 'n';
+        qsort(fk, (size_t)n, sizeof *fk, fk_cmp);
+        long from = (qs = strstr(req, "from=")) ? atol(qs + 5) : 0, page = (qs = strstr(req, "&n=")) ? atol(qs + 3) : 0;
+        (void)a;
+        long to = page > 0 && from + page < n ? from + page : n;
+        for (long i = from; i < to; i++)
+        {
+            char line[500];
+            if (fk[i].dir) snprintf(line, sizeof line, "d %s\n", fk[i].name);
+            else
+            {
+                struct tm tm;
+                time_t t = (time_t)fk[i].mtime;
+                localtime_r(&t, &tm);
+                snprintf(line, sizeof line, "f %ld %ld %s\ni %d %d %d 0 0 0\nt %04d%02d%02d\n", fk[i].size, fk[i].ms, fk[i].name,
+                         fk[i].scr, fk[i].scr == 8 ? 128 : 192, fk[i].scr == 8 ? 106 : 144, tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+            }
             fesp_outs(c, line);
         }
+        if (page > 0 && to < n) { char l[32]; snprintf(l, sizeof l, "+ %ld\n", to); fesp_outs(c, l); }
         fesp_close(c);
         printf("[%6u ms] the PC: its movie folder '%s'\n", now_ms(), rel);
     }
@@ -635,6 +684,7 @@ static void vdp_cmd(void)
     vdp.fills++;
 }
 
+static void sync_flip(uint8_t r2);
 static void vdp_out(uint8_t port, uint8_t v)
 {
     switch (port)
@@ -662,7 +712,7 @@ static void vdp_out(uint8_t port, uint8_t v)
         {
             int n = v & 0x3F;
             vdp.reg[n] = vdp.first;
-            if (n == 2) vdp.flips++;
+            if (n == 2) { vdp.flips++; sync_flip(vdp.first); }
             if (n == 16) vdp.pal_first = 1, vdp.pal_idx = vdp.first & 15;
         }
         else vdp.addr = ((uint32_t)(vdp.reg[14] & 7) << 14) | ((uint32_t)(v & 0x3F) << 8) | vdp.first;
@@ -717,11 +767,26 @@ static uint8_t rd(void *u, uint16_t a)
     return ram[a];
 }
 static int take_page = -1;
+// the sync: each page's picture time (from the slot copied to it), held against the sound
+// clock when the page is shown (the flips)
+extern int32_t movie_dbg_slot_ms[4];
+int32_t movie_dbg_clock(void);
+static int32_t page_ms[4] = { -1, -1, -1, -1 };
+static int64_t sync_sum;
+static unsigned sync_n;
+static void sync_flip(uint8_t r2)
+{
+    int pg = (r2 >> 5) & 3;
+    int32_t c = movie_dbg_clock();
+    if (c < 1000 || page_ms[pg] < 0) return;
+    sync_sum += c - page_ms[pg];             // (> 0: the picture after its sound)
+    sync_n++;
+}
 static void wr(void *u, uint16_t a, uint8_t v)
 {
     (void)u;
     if (a == W_TAKE) take_page = v;
-    if (a == W_DONE) check_copy();
+    if (a == W_DONE) { int s_ = pt_status[ST_TAKEN_SLOT]; if (take_page >= 0 && take_page < 4 && s_ < 4) page_ms[take_page] = movie_dbg_slot_ms[s_]; check_copy(); }
     if ((a >= 0x4000 && a < 0x8000) || (page2_cart && a >= 0x8000 && a < 0xC000)) { pt_write(a, v); return; }
     if (a >= 0xC000) ram[a] = v;
 }
@@ -757,7 +822,11 @@ static void check_copy(void)
     }
     if (pt_mode() != VM_PC && pt_mode() != VM_PC8) return;
     if (slot > 2 || take_page < 0 || !pcview_slot_pic(slot, &x, &y, &wb, &h, &scr)) return;
-    const uint8_t *pic = pt_buf + (uint32_t)slot * PT_SLOT_SIZE;
+    const uint8_t *sl = pt_buf + (uint32_t)slot * PT_SLOT_SIZE;
+    static uint8_t picbuf[VS_MAX_BYTES];
+    pcview_dbg_pic(slot, sl, picbuf);           // (the picture as pcview laid it in the slot: in pieces when big)
+    const uint8_t *pic = picbuf;
+    unsigned lat = pcview_dbg_line_at(slot);
     uint32_t base = (uint32_t)take_page * (scr == 8 ? 65536u : 32768u), rb = scr == 8 ? 256 : 128;
     unsigned bad = 0;
     for (int r = 0; r < h; r++)
@@ -783,14 +852,14 @@ static void check_copy(void)
     // the text lines too (pcview.c: rows 4, 170, 180, 194, 204, their pixels at 4000h + i * 800h)
     static const int ly[5] = { 4, 170, 180, 194, 204 };
     for (int i = 0; i < 5 && !player; i++)
-        for (int r = 0; r < 8; r++)
+        for (int r = 0; r < 8 && pcview_dbg_text(slot, i)[0] != 1; r++)        // (a line under a big picture: not drawn)
             for (uint32_t x = 0; x < rb; x++)
-                if (vdp_vram_at((base + (uint32_t)(ly[i] + r) * rb + x) & 0x1FFFF) != pic[0x4000 + i * 0x800 + r * rb + x])
+                if (vdp_vram_at((base + (uint32_t)(ly[i] + r) * rb + x) & 0x1FFFF) != sl[lat + i * 0x800 + r * rb + x])
                 {
                     bad++;
                     static int shown;
                     if (shown++ < 4) printf("    text line %d row %d byte %u: VRAM %02X, frame %02X; the frame's text: \"%s\"\n", i, r, x,
-                                            vdp_vram_at((base + (uint32_t)(ly[i] + r) * rb + x) & 0x1FFFF), pic[0x4000 + i * 0x800 + r * rb + x], pcview_dbg_text(slot, i));
+                                            vdp_vram_at((base + (uint32_t)(ly[i] + r) * rb + x) & 0x1FFFF), sl[lat + i * 0x800 + r * rb + x], pcview_dbg_text(slot, i));
                 }
     unsigned badpic = 0;
     int fy = -1, fx = -1;
@@ -893,6 +962,64 @@ static const step_t script_end[] = {
     { "\x01", 500, NULL },
     { NULL, 0, NULL },
 };
+// SIM_SCRIPT=big (built with -DPT_BIG): each picture size of the test build, N for the next
+static const step_t script_big[] = {
+    { "o", 3000, NULL },                        // the card: the movies s5l ... s8x133
+    { "\r", 3500, "b1" },
+    { "n", 3500, "b2" },
+    { "n", 3500, "b3" },
+    { "n", 3500, "b4" },
+    { "n", 3500, "b5" },
+    { "n", 3500, "b6" },
+    { "n", 3500, "b7" },
+    { "n", 3500, "b8" },
+    { "\x01", 3500, "b9" },
+    { NULL, 0, NULL },
+};
+
+// SIM_SCRIPT=pcsort: a big folder of PicoAmp on the PC (SIM_MOVIES: 45 movies): 32 a
+// page, More, O for the order (the last column the date, the screen)
+static const step_t script_pcsort[] = {
+    { "?", 2500, NULL },                        // ? T: the menu, A: the PC's address
+    { "t", 1500, NULL },
+    { "a", 500, NULL },
+    { "10.0.0.5\r", 300, NULL },
+    { "f", 1500, NULL },                        // the player
+    { "o", 3000, NULL },                        // the browser: the card
+    { "\x1d\r", 12000, "ps_sources" },          // the network
+    { "\x1f\x1f\x1f\x1f\x1f\x1f\r", 4000, "ps_name" },   // PicoAmp: its folder, by name
+    { "\x1c\x1c", 1500, "ps_name_end" },        // its last: More
+    { "o", 4000, "ps_date" },                   // O: by the date added
+    { "o", 4000, "ps_size" },
+    { "o", 4000, "ps_len" },
+    { "o", 4000, "ps_scr" },
+    { "\x1c\x1c\r", 4000, "ps_more" },          // More: 33-45
+    { "\x1c\x1c\r", 4000, "ps_prev" },          // Previous ones
+    { "o", 4000, "ps_name2" },                  // O: by the name again
+    { "\x01", 500, NULL },
+    { NULL, 0, NULL },
+};
+
+// SIM_SCRIPT=anew: E on a YouTube result: asked first (another key: not), then Y: the
+// PC makes it anew (new=1)
+static const step_t script_anew[] = {
+    { "?", 2500, NULL },
+    { "t", 1500, NULL },
+    { "a", 500, NULL },
+    { "10.0.0.5\r", 300, NULL },
+    { "f", 1500, NULL },
+    { "o", 3000, NULL },
+    { "\x1d\r", 12000, NULL },
+    { "\r", 9000, NULL },                        // YouTube: the search box
+    { "cats\r", 4000, NULL },
+    { "e", 1500, NULL },                          // E: asked
+    { "n", 1500, "an_ask" },                      // another key: not
+    { "e", 1500, "an_no" },
+    { "y", 3000, "an_ask2" },                     // Y: made anew
+    { "\x01", 3000, "an_making" },
+    { NULL, 0, NULL },
+};
+
 // SIM_SCRIPT=end2: a card movie's end, no queue, no playlist: the list's next (B), then
 // with repeat the first again (A)
 static const step_t script_end2[] = {
@@ -1293,8 +1420,12 @@ static int key_take(void)
     {
         save_png(s->shot);
         unsigned f = vdp.flips - flips_at, dt = now_ms() - ms_at;
-        printf("[%6u ms] %-11s %u pages shown in %u ms = %.1f fps, bytes copied %u%%, copy %u us, lost %u\n", now_ms(), s->shot, f, dt,
+        printf("[%6u ms] %-11s %u pages shown in %u ms = %.1f fps, bytes copied %u%%, copy %u us, lost %u", now_ms(), s->shot, f, dt,
                dt ? f * 1000.0 / dt : 0, pcview_copied_pct(), (unsigned)pt_copy_us(), (unsigned)pt_lost());
+        if (sync_n) printf(", picture %+d ms after its sound", (int)(sync_sum / (int64_t)sync_n));
+        printf("\n");
+        sync_sum = 0;
+        sync_n = 0;
     }
     if (key_i == 0) { flips_at = vdp.flips; ms_at = now_ms(); }
     int k = (unsigned char)s->keys[key_i++];
@@ -1542,6 +1673,7 @@ int main(int argc, char **argv)
     outdir = argv[2];
     if (getenv("SIM_SCRIPT") && !strcmp(getenv("SIM_SCRIPT"), "end")) script = script_end;
     if (getenv("SIM_SCRIPT") && !strcmp(getenv("SIM_SCRIPT"), "end2")) script = script_end2;
+    if (getenv("SIM_SCRIPT") && !strcmp(getenv("SIM_SCRIPT"), "big")) script = script_big;
     if (getenv("SIM_SCRIPT") && !strcmp(getenv("SIM_SCRIPT"), "plist")) script = script_plist;
     if (getenv("SIM_SCRIPT") && !strcmp(getenv("SIM_SCRIPT"), "mouse")) script = script_mouse;
     if (getenv("SIM_SCRIPT") && !strcmp(getenv("SIM_SCRIPT"), "yt")) script = script_yt;
@@ -1558,6 +1690,8 @@ int main(int argc, char **argv)
     if (getenv("SIM_SCRIPT") && !strcmp(getenv("SIM_SCRIPT"), "histd")) script = script_histd;
     if (getenv("SIM_SCRIPT") && !strcmp(getenv("SIM_SCRIPT"), "favs")) script = script_favs;
     if (getenv("SIM_SCRIPT") && !strcmp(getenv("SIM_SCRIPT"), "help")) script = script_help;
+    if (getenv("SIM_SCRIPT") && !strcmp(getenv("SIM_SCRIPT"), "pcsort")) script = script_pcsort;
+    if (getenv("SIM_SCRIPT") && !strcmp(getenv("SIM_SCRIPT"), "anew")) script = script_anew;
     if (getenv("SIM_SCRIPT") && !strcmp(getenv("SIM_SCRIPT"), "covers")) script = script_covers;
     if (!getenv("SIM_TITLE")) movie_no_title();     // (SIM_TITLE=1: the start's title film too)
     if (getenv("SIM_SCRIPT") && !strcmp(getenv("SIM_SCRIPT"), "wifilong")) script = script_wifilong;

@@ -16,6 +16,7 @@
 #include <string.h>
 #include "ff.h"
 #include "mp3dec.h"
+#include "aacdec.h"
 #include "pva_internal.h"
 #include "pva_mp3_alloc.h"
 #ifndef PVA_HOST
@@ -25,7 +26,8 @@
 #define MAX_FRAME_SAMPLES   1152u
 #define INBUF_SIZE          (8u * 1024u)
 #define PVA_READ_CHUNK      (4u * 1024u)
-#define MP3_POOL_SIZE       (24u * 1024u + 512u)   // Helix needs 23.9 KB on the RP2350
+#define MP3_POOL_SIZE       (24u * 1024u + 512u)   // Helix needs 23.9 KB on the RP2350 (its AAC-LC decoder 20.4 KB: the same pool)
+#define AAC_FRAME_SAMPLES   1024u
 #define TAG_SCAN_MAX        (64u * 1024u)   // ID3v2 bytes we are willing to read for tags
 
 // ---------------- decoder memory pool (Helix MPDEC_ALLOCATOR) ----------------
@@ -43,8 +45,14 @@ void *pva_mp3_alloc(size_t size)
     return p;
 }
 
+// the Helix AAC decoder (lib/helixaac) takes its memory from the same pool: one decoder at a time
+void *helix_malloc(int size) { return size > 0 ? pva_mp3_alloc((size_t)size) : NULL; }
+void helix_free(void *ptr) { (void)ptr; }
+
 // ---------------- state ----------------
 static HMP3Decoder decoder;
+static HAACDecoder aac;                 // (a stream of AAC: PicoTube's movies)
+static bool      is_aac;
 static uint8_t  *inbuf;
 static uint32_t  in_len, in_pos;
 static FIL      *filep;               // in the arena
@@ -310,9 +318,67 @@ static void refill(void)
 static bool reset_decoder(void)
 {
     mp3_pool_used = 0;
-    decoder = MP3InitDecoder();
     bad_frames = 0;
+    if (is_aac) { decoder = NULL; aac = AACInitDecoder(); return aac != NULL; }
+    aac = NULL;
+    decoder = MP3InitDecoder();
     return decoder != NULL;
+}
+
+// ---------------- AAC (ADTS frames, from a stream) ----------------
+// the ADTS frame at p: its length (13 bits), or 0 when p is not one (sync, layer 0,
+// a sane length)
+static uint32_t adts_len(const uint8_t *p, uint32_t avail)
+{
+    if (avail < 7u || p[0] != 0xFF || (p[1] & 0xF6) != 0xF0) return 0;
+    uint32_t len = ((uint32_t)(p[3] & 3) << 11) | ((uint32_t)p[4] << 3) | (p[5] >> 5);
+    return len >= 7u && len <= 6144u ? len : 0;
+}
+
+static int produce_aac(void)
+{
+    for (int attempt = 0; attempt < 6; attempt++)
+    {
+        refill();
+        uint32_t avail = in_len - in_pos;
+        if (avail < 7u) return (file_eof || pva_net_ended()) ? -1 : 0;
+        uint8_t *p = inbuf + in_pos;
+        uint32_t len = adts_len(p, avail);
+        if (!len)
+        {
+            // (not a frame's start: on to the next sync word)
+            int off = AACFindSyncWord(p + 1, (int)avail - 1);
+            if (off < 0) { in_pos = in_len - 1u; continue; }
+            in_pos += (uint32_t)off + 1u;
+            continue;
+        }
+        if (avail < len) return pva_net_ended() ? -1 : 0;     // (a whole frame only)
+        unsigned char *q = p;
+        int left = (int)len;
+        int err = AACDecode(aac, &q, &left, pcm);
+        in_pos += len;
+        if (err == ERR_AAC_NONE)
+        {
+            AACFrameInfo fi;
+            AACGetLastFrameInfo(aac, &fi);
+            if (fi.nChans < 1 || fi.outputSamps <= 0) continue;
+            uint32_t frames = (uint32_t)fi.outputSamps / (uint32_t)fi.nChans;
+            if (frames > AAC_FRAME_SAMPLES) frames = AAC_FRAME_SAMPLES;
+            if (fi.nChans == 1)
+                for (int i = (int)frames - 1; i >= 0; i--)
+                    pcm[2 * i] = pcm[2 * i + 1] = pcm[i];
+            else if (fi.nChans > 2) frames = 0;              // (stereo or mono only)
+            if (fi.sampRateOut > 0) rate = (uint32_t)fi.sampRateOut;
+            last_fi.samprate = fi.sampRateOut;
+            last_fi.nChans = fi.nChans;
+            last_fi.bitrate = fi.bitRate;
+            bad_frames = 0;
+            if (frames) return (int)frames;
+            continue;
+        }
+        if (++bad_frames > 64u) return -1;
+    }
+    return 0;
 }
 
 // Look at the first frame: Xing/Info or VBRI header, else CBR estimate.
@@ -619,6 +685,7 @@ void pva_dec_close(void)
 {
     close_file();
     stream = false;
+    is_aac = false;
     format = 0;
     vu_l = vu_r = 0;
 }
@@ -684,9 +751,19 @@ int pva_dec_open(const char *path, pva_track_info_t *info)
 
 // MP3 from the network buffer: no tags, no length, no seeking. Rate, channels
 // and bitrate are known after the first frame (pva_dec_frame_info).
+int pva_dec_open_stream_aac(pva_track_info_t *info)
+{
+    is_aac = true;
+    int r = pva_dec_open_stream(info);
+    if (r != PVA_OK) is_aac = false;
+    return r;
+}
+
 int pva_dec_open_stream(pva_track_info_t *info)
 {
+    bool want_aac = is_aac;
     pva_dec_close();
+    is_aac = want_aac;
     pva_eq_reset();
     memset(info, 0, sizeof *info);
     in_len = in_pos = 0;
@@ -719,7 +796,7 @@ int pva_dec_step(void)
     uint32_t max_frames = 0;
     int16_t *out = pva_hal_audio_acquire(&max_frames);
     if (!out) return 0;
-    int n = (format == PVA_DE_MP3) ? produce_mp3() : produce_wav(max_frames);
+    int n = (format == PVA_DE_MP3) ? (is_aac ? produce_aac() : produce_mp3()) : produce_wav(max_frames);
     if (n <= 0) return n;
     if ((uint32_t)n > max_frames) n = (int)max_frames;
     pva_eq_process(pcm, (uint32_t)n, rate);

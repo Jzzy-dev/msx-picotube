@@ -5,7 +5,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-#define NS_RING 24576u
+#define NS_RING 32768u                  // (a whole big picture's packet fits)
 
 bool     ns_init(void);
 bool     ns_open(const char *url, uint32_t from);   // from: a byte (Range: bytes=from-)

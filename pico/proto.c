@@ -47,7 +47,7 @@ void pt_init(const uint8_t *rom)
     pt_status[ST_TAKEN_SLOT] = 0xFF;
 
     // the speed test's bank: fixed pseudo-random bytes
-    uint8_t *tb = pt_buf + PT_TEST_BANK * PT_BANK_SIZE;
+    uint8_t *tb = pt_buf + PT_TEST_MEM * PT_BANK_SIZE;
     uint32_t x = 0x12345678u;
     uint16_t sum = 0;
     for (uint32_t i = 0; i < PT_BANK_SIZE; i++)
@@ -58,7 +58,7 @@ void pt_init(const uint8_t *rom)
     }
     pt_status[ST_TESTSUM] = (uint8_t)sum;
     pt_status[ST_TESTSUM + 1] = (uint8_t)(sum >> 8);
-    memset(pt_buf + PT_TEXT_BANK * PT_BANK_SIZE, 0, PT_BANK_SIZE);
+    memset(pt_buf + PT_TEXT_MEM * PT_BANK_SIZE, 0, PT_BANK_SIZE);
     pt_bank_base = 0;
 }
 
@@ -67,7 +67,8 @@ void PT_RAMFUNC(pt_write)(uint16_t addr, uint8_t data)
     switch (addr)
     {
     case W_BANK:
-        pt_bank_base = (uint32_t)(data < PT_NBANKS ? data : 0) * PT_BANK_SIZE;
+        // (slots 0 and 1: banks 0-7; the test and the text: 12, 13 in 8, 9 of the memory)
+        pt_bank_base = (uint32_t)(data < 8u ? data : data == PT_TEST_BANK ? PT_TEST_MEM : data == PT_TEXT_BANK ? PT_TEXT_MEM : 0u) * PT_BANK_SIZE;
         break;
     case W_TAKE:
     {

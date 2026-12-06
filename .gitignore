@@ -3,7 +3,8 @@ build/
 *.ppm
 out/
 out*/
-pico/lib/
+pico/lib/*
+!pico/lib/helixaac/
 /sim
 /sim_real
 /sim_title

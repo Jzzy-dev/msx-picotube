@@ -28,7 +28,10 @@ extern char font8x8_basic[128][8];     // (render.c)
 #define LINES       5
 #define LINE_ROWS   8
 #define LINE_CHARS  32
-#define LINE_DATA   0x4000u         // line i's pixels at 4000h + i * 800h in the slot (bank 1)
+#define LINE_DATA   0x4000u         // line i's pixels at 4000h + i * 800h in the slot (bank 1; after a big picture: further on)
+#define PV_BOX_H    106             // the player's picture box (SCREEN 8): its rows at most
+#define PV_FREE_Y0  46              // the free rows between the progress bar and the spectrum: 46-153
+#define PV_FREE_Y1  154
 #define TAKES       5u
 #define PAGES       3
 #define RUNS_AT     0x6800u         // the runs for the pages: from here (bank 1) ...
@@ -55,6 +58,7 @@ typedef struct
     unsigned bytes[PAGES];          // the picture bytes in each page's list
     char text[LINES][LINE_CHARS + 1];
     bool player;                    // a player frame: after the take, the page shows ui[page]
+    unsigned line_at;               // (the text lines' pixels in the slot: 4000h, after a big picture further on)
     page_ui_t ui[2];                // (SCREEN 8: two pages)
 } meta_t;
 
@@ -101,6 +105,66 @@ void pcview_reset(void)
 
 static bool still(uint32_t from) { return from == ~0u || claims_now < from + TAKES; }
 static void sent(uint32_t *from) { if (*from == ~0u) *from = claims_now; }
+
+// ---- a picture in the slot: in pieces from the slot's start. Column strips of 128 bytes
+// at most (the MSX copies a row with its 128 OUTIs), each in rows that fit in a bank (its
+// copy goes on to the next bank only at a bank's end); a copy rectangle a piece. A
+// picture of one piece (all but the big ones): as it always was, from 0
+typedef struct { int op; uint8_t *slot; const uint8_t *pic; uint8_t *out; uint8_t *tab; int n; unsigned vaddr; int rb; } piece_u;
+
+static void piece(piece_u *u, int wb, int x0, int sw, int y0, int rows, unsigned at)
+{
+    for (int y = 0; y < rows && u->op != 2; y++)
+    {
+        size_t from = (size_t)(y0 + y) * wb + x0;
+        if (u->op == 0) memcpy(u->slot + at + (unsigned)(y * sw), u->pic + from, (size_t)sw);
+        else memcpy(u->out + from, u->pic + at + (unsigned)(y * sw), (size_t)sw);
+    }
+    if (u->op == 2) render_copy(u->tab, u->n++, at, u->vaddr + (unsigned)(y0 * u->rb + x0), sw, rows, u->rb);
+}
+
+static unsigned pic_pieces(int wb, int h, piece_u *u)
+{
+    int strip = wb > 128 ? 128 : wb;
+    unsigned at = 0, end = 0;
+    for (int x0 = 0; x0 < wb; x0 += strip)
+    {
+        int sw = wb - x0 < strip ? wb - x0 : strip;
+        for (int y = 0; y < h; )
+        {
+            unsigned room = (((at | 0x3FFFu) + 1u) - at) / (unsigned)sw;
+            if (!room) { at = (at | 0x3FFFu) + 1u; continue; }
+            int n = (unsigned)(h - y) < room ? h - y : (int)room;
+            piece(u, wb, x0, sw, y, n, at);
+            at += (unsigned)(n * sw);
+            end = at;
+            at = (at + 3u) & ~3u;
+            y += n;
+        }
+    }
+    return end;
+}
+
+static unsigned pic_place(uint8_t *slot, const uint8_t *pic, int wb, int h)
+{
+    piece_u u = { 0, slot, pic, NULL, NULL, 0, 0, 0 };
+    return pic_pieces(wb, h, &u);
+}
+
+static void pic_get(uint8_t *o, const uint8_t *slot, int wb, int h)
+{
+    piece_u u = { 1, NULL, slot, o, NULL, 0, 0, 0 };
+    pic_pieces(wb, h, &u);
+}
+
+static int pic_copies(uint8_t *tab, int n, unsigned vaddr, int wb, int h, int rb)
+{
+    piece_u u = { 2, NULL, NULL, NULL, tab, n, vaddr, rb };
+    pic_pieces(wb, h, &u);
+    return u.n;
+}
+
+static unsigned up_to(unsigned a, unsigned b, unsigned step) { a = (a + step - 1u) / step * step; return a > b ? a : b; }
 
 void pcview_take(const uint8_t *slot_data, int slot, int page)
 {
@@ -152,7 +216,7 @@ void pcview_take(const uint8_t *slot_data, int slot, int page)
     {
         s->valid = true;
         s->x = m->x; s->y = m->y; s->wb = m->wb; s->h = m->h; s->screen = m->screen;
-        memcpy(s->data, slot_data, (size_t)m->wb * m->h);
+        pic_get(s->data, slot_data, m->wb, m->h);
         full_sum += (unsigned)(m->wb * m->h);
         copied_sum += m->bytes[page];
         if (full_sum >= 50000u)
@@ -287,16 +351,23 @@ int pcview_frame(uint8_t *slot, int slot_no, const vs_dec *d, bool picture, cons
         V.box_on = true;
         V.box_from = ~0u;
     }
-    int bx = (256 - bw) / 2, by = AREA_Y + (AREA_H - bh) / 2;
+    // (a box taller than the area: the big pictures, on the whole screen's
+    // middle; the text lines in its way are not drawn)
+    bool big = bh > AREA_H;
+    int bx = (256 - bw) / 2, by = big ? (212 - bh) / 2 : AREA_Y + (AREA_H - bh) / 2;
     int px = bx + ((bw - w) / 2 & ~1), py = by + (bh - h) / 2;
     int wb = s8 ? w : w / 2, xb = s8 ? px : px / 2;
-    bool fill = V.box_on;
+    static bool was_big;
+    bool fill = V.box_on, fill_all = fill && (big || was_big);
     if (fill)
     {
         sent(&V.box_from);
-        if (!still(V.box_from)) V.box_on = false;
+        if (!still(V.box_from)) { V.box_on = false; was_big = big; }
     }
-    if (picture) memcpy(slot, d->fb, (size_t)wb * h);
+    unsigned pic_end = picture ? pic_place(slot, d->fb, wb, h) : 0;
+    unsigned line_at = up_to(pic_end, LINE_DATA, 0x800u), runs_at = line_at + LINES * 0x800u;
+    bool hide[LINES];
+    for (int i = 0; i < LINES; i++) hide[i] = big && line_y[i] + LINE_ROWS > by && line_y[i] < by + bh;
 
     // the text lines: all of them, rendered (the pages need different parts)
     meta_t *m = &meta[slot_no];
@@ -305,28 +376,31 @@ int pcview_frame(uint8_t *slot, int slot_no, const vs_dec *d, bool picture, cons
     for (int i = 0; i < LINES; i++)
     {
         snprintf(m->text[i], sizeof m->text[i], "%s", lines[i] ? lines[i] : "");
-        uint8_t *p = slot + LINE_DATA + (unsigned)i * 0x800u;
+        uint8_t *p = slot + line_at + (unsigned)i * 0x800u;
         if (s8) text8(p, m->text[i]);
         else
         {
             memset(p, 0, 128 * LINE_ROWS);
             render_text5(p, 128, 0, 0, m->text[i], 15, 0);
         }
+        if (hide[i]) { memset(m->text[i], 1, LINE_CHARS); m->text[i][LINE_CHARS] = 0; }    // (not drawn: whole when it shows again)
     }
 
     // a list for each page
     m->pic = picture;
     m->fill = fill;
     m->x = xb; m->y = py; m->wb = wb; m->h = h; m->screen = screen;
+    m->line_at = line_at;
     int most = 0;
-    runs_t rw = { slot, RUNS_AT, 0 };
+    runs_t rw = { slot, runs_at, 0 };
     for (int pg = 0; pg < PAGES; pg++)
     {
         uint8_t *tab = render_tab(slot, pg);
         int n = 0;
         m->bytes[pg] = 0;
         uint32_t base = (uint32_t)pg * (s8 ? 65536u : 32768u);
-        if (fill) render_fill(tab, n++, 0x00, 0, AREA_Y, 256, AREA_H);
+        if (fill_all) { render_fill(tab, n++, 0x00, 0, 0, 256, 212); page_text_ok[pg] = false; }
+        else if (fill) render_fill(tab, n++, 0x00, 0, AREA_Y, 256, AREA_H);
 
         // this page's runs: the picture's and the text's
         unsigned start = (rw.at + 3u) & ~3u, keep_at = rw.at, keep_count = rw.count;
@@ -339,7 +413,7 @@ int pcview_frame(uint8_t *slot, int slot_no, const vs_dec *d, bool picture, cons
             if (!pic_whole)
             {
                 unsigned r0 = rw.count, a0 = rw.at;
-                int sentb = pic_runs(&rw, slot, s, wb, h, base + (uint32_t)(py * rb + xb), rb);
+                int sentb = pic_runs(&rw, d->fb, s, wb, h, base + (uint32_t)(py * rb + xb), rb);
                 if (sentb < 0) { rw.at = a0; rw.count = r0; pic_whole = true; }
                 else m->bytes[pg] = (unsigned)sentb;
                 if (pg == 0) { pcview_dbg_runs = rw.count - r0; pcview_dbg_sent = (unsigned)(sentb < 0 ? 0 : sentb); pcview_dbg_rows = (unsigned)h; }
@@ -350,7 +424,7 @@ int pcview_frame(uint8_t *slot, int slot_no, const vs_dec *d, bool picture, cons
         {
             unsigned r0 = rw.count, a0 = rw.at;
             for (int i = 0; i < LINES && !lines_whole; i++)
-                if (!line_runs(&rw, slot + LINE_DATA + (unsigned)i * 0x800u, m->text[i], page_text[pg][i], i, base, rb, s8))
+                if (!hide[i] && !line_runs(&rw, slot + line_at + (unsigned)i * 0x800u, m->text[i], page_text[pg][i], i, base, rb, s8))
                     lines_whole = true;
             if (lines_whole) { rw.at = a0; rw.count = r0; }
         }
@@ -367,13 +441,14 @@ int pcview_frame(uint8_t *slot, int slot_no, const vs_dec *d, bool picture, cons
 
         if (pic_whole)
         {
-            render_copy(tab, n++, 0, (unsigned)(py * rb + xb), wb, h, rb);
+            n = pic_copies(tab, n, (unsigned)(py * rb + xb), wb, h, rb);
             m->bytes[pg] = (unsigned)(wb * h);
         }
         if (lines_whole)
             for (int i = 0; i < LINES; i++)
             {
-                unsigned off = LINE_DATA + (unsigned)i * 0x800u;
+                if (hide[i]) continue;
+                unsigned off = line_at + (unsigned)i * 0x800u;
                 render_copy(tab, n++, off, (unsigned)line_y[i] * (unsigned)rb, s8 ? 256 : 128, LINE_ROWS, rb);
             }
         render_table(tab, n, !s8, mode);
@@ -621,21 +696,33 @@ int pcview_player(uint8_t *slot, int slot_no, const vs_dec *d, bool picture, con
     const int rb = 256;
     int w = picture ? d->w : 0, h = picture ? d->h : 0;
     uint8_t bgc = u->dark ? 0x00 : u->bg;
+    // (a box taller than the player's: the big pictures; the widgets in its
+    // way are not drawn. To or from such a box: the whole screen again)
+    // the picture's place: the player's box (128 x 106) as always; a bigger one (the BIG
+    // test's) in the free rows between the progress bar and the spectrum, centred, when
+    // its picture fits there (a 16:9 one up to 192 x 108); a taller picture over the
+    // spectrum, the widgets in its way not drawn. To or from a bigger box: the whole
+    // screen again
+    bool norm = bw <= 128 && bh <= PV_BOX_H, was_norm = V.bw <= 128 && V.bh <= PV_BOX_H;
+    bool fits = !norm && h <= PV_FREE_Y1 - PV_FREE_Y0, big = !norm && !fits;
     if (w != V.vw || h != V.vh || bw != V.bw || bh != V.bh || bgc != V.bg)
     {
+        if (!norm || !was_norm) page_ui[0].ok = page_ui[1].ok = false;
         V.vw = w; V.vh = h; V.bw = bw; V.bh = bh; V.bg = bgc;
         V.box_on = true;
         V.box_from = ~0u;
     }
-    int bx = (256 - bw) / 2, by = UI_BOX_Y;
-    int px = bx + ((bw - w) / 2 & ~1), py = by + (bh - h) / 2;
+    int eh = fits ? PV_FREE_Y1 - PV_FREE_Y0 : bh;       // (the box's rows on the screen)
+    int bx = (256 - bw) / 2, by = fits ? PV_FREE_Y0 : big && UI_BOX_Y + bh > 212 ? 212 - bh : UI_BOX_Y;
+    int px = bx + ((bw - w) / 2 & ~1), py = by + (eh - h) / 2;
     bool fill = V.box_on;
     if (fill)
     {
         sent(&V.box_from);
         if (!still(V.box_from)) V.box_on = false;
     }
-    if (picture) memcpy(slot, d->fb, (size_t)w * h);
+    unsigned pic_end = picture ? pic_place(slot, d->fb, w, h) : 0;
+#define W_HID(wi) (big && w_y1[wi] > by && w_y0[wi] < by + eh)
 
     meta_t *m = &meta[slot_no];
     bmeta[slot_no].browser = false;
@@ -644,7 +731,7 @@ int pcview_player(uint8_t *slot, int slot_no, const vs_dec *d, bool picture, con
     m->fill = fill;
     m->x = px; m->y = py; m->wb = w; m->h = h; m->screen = 8;
     int most = 0;
-    runs_t rw = { slot, RUNS_AT, 0 };
+    runs_t rw = { slot, up_to(pic_end, RUNS_AT, 4u), 0 };
     static uint8_t ra[256], rb_[256];
     for (int pg = 0; pg < 2; pg++)
     {
@@ -664,7 +751,7 @@ int pcview_player(uint8_t *slot, int slot_no, const vs_dec *d, bool picture, con
         else
         {
             *aft = *old;
-            if (fill) render_fill(tab, n++, bgc, bx, by, bw, bh);
+            if (fill) render_fill(tab, n++, bgc, bx, by, bw, eh);
         }
         aft->ok = true;
         aft->u.bg = u->bg;
@@ -680,7 +767,7 @@ int pcview_player(uint8_t *slot, int slot_no, const vs_dec *d, bool picture, con
             if (!pic_whole)
             {
                 unsigned r0 = rw.count, a0 = rw.at;
-                int sentb = pic_runs(&rw, slot, s, w, h, base + (uint32_t)(py * rb + px), rb);
+                int sentb = pic_runs(&rw, d->fb, s, w, h, base + (uint32_t)(py * rb + px), rb);
                 if (sentb < 0) { rw.at = a0; rw.count = r0; pic_whole = true; }
                 else m->bytes[pg] = (unsigned)sentb;
             }
@@ -689,6 +776,7 @@ int pcview_player(uint8_t *slot, int slot_no, const vs_dec *d, bool picture, con
         for (int wi = 0; wi < W_N; wi++)
         {
             bool was_blank = (aft->blank >> wi) & 1;
+            if (W_HID(wi)) { aft->blank |= (uint8_t)(1u << wi); continue; }      // (under the picture)
             if (!was_blank && w_same(wi, u, &aft->u)) continue;
             unsigned r0 = rw.count, a0 = rw.at;
             bool ok = true;
@@ -714,6 +802,7 @@ int pcview_player(uint8_t *slot, int slot_no, const vs_dec *d, bool picture, con
                 idx -= n_rows;
             }
             if (wi == W_N) { aft->rep = 0; continue; }
+            if (W_HID(wi)) { aft->rep++; continue; }
             ui_row(&aft->u, wi, (aft->blank >> wi) & 1, y, ra);
             unsigned r0 = rw.count, a0 = rw.at;
             if (!run_put(&rw, base + (uint32_t)(y * rb), ra, 256)) { rw.at = a0; rw.count = r0; break; }
@@ -731,7 +820,7 @@ int pcview_player(uint8_t *slot, int slot_no, const vs_dec *d, bool picture, con
         else { rw.at = keep_at; rw.count = keep_count; }
         if (pic_whole)
         {
-            render_copy(tab, n++, 0, (unsigned)(py * rb + px), w, h, rb);
+            n = pic_copies(tab, n, (unsigned)(py * rb + px), w, h, rb);
             m->bytes[pg] = (unsigned)(w * h);
         }
         render_table(tab, n, false, mode);
@@ -892,6 +981,8 @@ bool pcview_slot_pic(int slot_no, int *x, int *y, int *wb, int *h, int *screen)
 }
 
 const char *pcview_dbg_text(int slot_no, int line) { return meta[slot_no].text[line]; }     // (the simulator)
+unsigned pcview_dbg_line_at(int slot_no) { return meta[slot_no].line_at; }
+void pcview_dbg_pic(int slot_no, const uint8_t *slot, uint8_t *o) { pic_get(o, slot, meta[slot_no].wb, meta[slot_no].h); }
 
 // ---------------------------------------------------------------- another screen's memory
 uint8_t *pcview_scratch(size_t *n)

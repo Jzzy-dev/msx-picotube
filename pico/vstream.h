@@ -24,9 +24,10 @@
 #include <stddef.h>
 #include <stdbool.h>
 
-#define VS_MAX_W     192         // pixels (SCREEN 5's large box)
-#define VS_MAX_H     144
-#define VS_MAX_BYTES 13824       // a picture's bytes at most (192 x 144 / 2; SCREEN 8 128 x 106 = 13568)
+// (bigger pictures: SCREEN 8 up to 172 x 140, SCREEN 5 up to 252 x 192)
+#define VS_MAX_W     252
+#define VS_MAX_H     192
+#define VS_MAX_BYTES 24192       // 252 x 192 / 2; SCREEN 8 172 x 140 = 24080
 
 typedef struct vstream vstream;
 

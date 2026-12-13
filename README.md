@@ -24,6 +24,11 @@ MSX2 only copies finished pictures into the VDP and shows them.
 **Version 1.14: a player like PicoAmp,** movies from the microSD card and the
 network, and the PC's screen.
 
+The combined firmware (`bin/picoamp-picotube*.uf2`) now holds **PicoAmp v1.17** (PicoTube 1.14
+unchanged): PicoAmp's **K** page is the game link's whole menu on the MSX, with PicoAmp for Windows
+(the game, the machine, the emulator, the extras; the game plays on the PC with the MSX as its
+keyboard and joysticks). See [msx-picoplay-picoamp](https://github.com/Jzzy-dev/msx-picoplay-picoamp).
+
 New in 1.14:
 - **Bigger pictures.** **V** now has SCREEN 8 at 128 x 106, 140 x 116, 156 x 128 and 172 x 140,
   and SCREEN 5 at 128 x 106, 192 x 144, 212 x 158, 232 x 174 and 252 x 192 (each step 10% wider
